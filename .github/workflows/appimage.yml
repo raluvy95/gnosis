@@ -12,7 +12,7 @@ jobs:
       - uses: cachix/install-nix-action@v27
       - name: Bundle AppImage
         run: |
-          nix bundle --bundler github:ralismark/nix-appimage/7946addbc0d97e358a6d7aefe5e82310f0fe6b18 .#appimage-entry \
+          nix bundle --bundler github:ralismark/nix-appimage/7946addbc0d97e358a6d7aefe5e82310f0fe6b18 .#default \
             --out-link result-appimage --show-trace --print-build-logs \
             --option max-jobs 2 --option cores 2
           cp -L result-appimage Gnosis-x86_64.AppImage
