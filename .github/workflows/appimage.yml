@@ -57,3 +57,37 @@ jobs:
           tail -n 100 "$work/weston.log" "$work/gnosis.log" "$work/site.log"
           find "$work" /tmp -name '*stderr.log' -print -exec tail -n 60 {} \; 2>/dev/null
           exit 1
+
+  release:
+    name: Publish release
+    # Runs only when the build and the launch test both pass.
+    needs: appimage
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Gnosis-x86_64-AppImage
+      - name: Publish the AppImage as a release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          sha256sum Gnosis-x86_64.AppImage > SHA256SUMS
+          cat > notes.md <<NOTES
+          Gnosis AppImage for x86_64 Linux, built from commit $GITHUB_SHA.
+
+          Download \`Gnosis-x86_64.AppImage\` from the assets below, then run:
+
+              chmod +x Gnosis-x86_64.AppImage
+              ./Gnosis-x86_64.AppImage
+
+          - Nix is not needed to run it.
+          - Includes Mesa graphics drivers for Intel and AMD. NVIDIA's proprietary driver is not covered.
+          - Needs unprivileged user namespaces. Brave's sandbox stays enabled.
+          - CI loaded a test page with software rendering. GPU rendering is not tested there.
+          NOTES
+          gh release create "appimage-$GITHUB_RUN_NUMBER" Gnosis-x86_64.AppImage SHA256SUMS \
+            --target "$GITHUB_SHA" --title "Gnosis AppImage (build $GITHUB_RUN_NUMBER)" \
+            --notes-file notes.md --latest
