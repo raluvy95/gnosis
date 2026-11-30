@@ -12,7 +12,7 @@ jobs:
       - uses: cachix/install-nix-action@v27
       - name: Bundle AppImage
         run: |
-          nix bundle --bundler github:ralismark/nix-appimage/7946addbc0d97e358a6d7aefe5e82310f0fe6b18 .#appimage-entry \
+          nix build .#appimage \
             --out-link result-appimage --show-trace --print-build-logs \
             --option max-jobs 2 --option cores 2
           cp -L result-appimage Gnosis-x86_64.AppImage
@@ -24,3 +24,36 @@ jobs:
           path: Gnosis-x86_64.AppImage
           if-no-files-found: error
           compression-level: 0
+      - name: Launch the AppImage and load a page in sandboxed Brave
+        timeout-minutes: 10
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y weston
+          # Runner-only: Ubuntu blocks unprivileged user namespaces. Brave's sandbox stays on.
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          appimage="$PWD/Gnosis-x86_64.AppImage"
+          work="$RUNNER_TEMP/smoke"
+          mkdir -p "$work/site" "$work/runtime" "$work/home" "$work/tmp"
+          chmod 700 "$work/runtime"
+          # The probe is requested only if Brave renders the page and runs its script.
+          echo '<title>smoke</title><script>new Image().src = "/__ready"</script>' > "$work/site/index.html"
+          python3 -m http.server 8765 --bind 127.0.0.1 --directory "$work/site" > "$work/site.log" 2>&1 &
+          export XDG_RUNTIME_DIR="$work/runtime" WAYLAND_DISPLAY=wayland-smoke
+          weston --backend=headless-backend.so --socket=wayland-smoke --idle-time=0 > "$work/weston.log" 2>&1 &
+          for attempt in $(seq 1 30); do test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" && break; sleep 1; done
+          HOME="$work/home" TMPDIR="$work/tmp" APPIMAGE_EXTRACT_AND_RUN=1 \
+            GDK_BACKEND=wayland XDG_SESSION_TYPE=wayland GNOSIS_SOFTWARE_RENDERING=1 \
+            dbus-run-session -- "$appimage" --private-instance http://127.0.0.1:8765/ > "$work/gnosis.log" 2>&1 &
+          for attempt in $(seq 1 180); do
+            if grep -q 'GET /__ready' "$work/site.log"; then
+              if pgrep -af 'brave.*--no-sandbox'; then echo "Brave is running without its sandbox"; exit 1; fi
+              cat "$work/gnosis.log"
+              echo "Page loaded in Brave"; exit 0
+            fi
+            sleep 1
+          done
+          tail -n 100 "$work/weston.log" "$work/gnosis.log" "$work/site.log"
+          find "$work" /tmp -name '*stderr.log' -print -exec tail -n 60 {} \; 2>/dev/null
+          exit 1

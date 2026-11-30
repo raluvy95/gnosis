@@ -17,6 +17,23 @@
       done
       exec ${package}/bin/gnosis "$@"
     '';
+    # Pinned: newer launchers mount the store wrongly on hosts without /nix.
+    appimageBundler = builtins.getFlake "github:ralismark/nix-appimage/7946addbc0d97e358a6d7aefe5e82310f0fe6b18";
+    # A chrooted process cannot create user namespaces, which Brave's sandbox
+    # needs. Switch roots with pivot_root instead, as bubblewrap does.
+    appimageApprun = pkgs.pkgsStatic.runCommandCC "AppRun" { } ''
+      mkdir -p $out/mountroot
+      cp ${appimageBundler}/appruns/userns-chroot/main.c main.c
+      substituteInPlace main.c \
+        --replace-fail '#include <sys/mount.h>' $'#include <sys/mount.h>\n#include <sys/syscall.h>' \
+        --replace-fail '// tmpfs so we don' $'die_if(mount("none", "/", NULL, MS_REC | MS_SLAVE, NULL) < 0, "make / a slave mount");\n\t// tmpfs so we don' \
+        --replace-fail 'die_if(chroot(mountroot) < 0, "cannot chroot %s", mountroot);' $'die_if(chdir(mountroot) < 0, "cannot enter %s", mountroot);\n\tdie_if(syscall(SYS_pivot_root, ".", ".") < 0, "cannot pivot_root %s", mountroot);\n\tdie_if(umount2(".", MNT_DETACH) < 0, "cannot detach old root");\n\tdie_if(chdir("/") < 0, "cannot enter new root");'
+      $CC main.c -o $out/AppRun
+    '';
+    appimage = appimageBundler.inputs.nixpkgs.legacyPackages.${system}.pkgsStatic.callPackage "${appimageBundler}/mkAppImage.nix" {
+      mkappimage-runtime = appimageBundler.packages.${system}.appimage-runtimes.appimage-type2-runtime;
+      mkappimage-apprun = appimageApprun;
+    } { program = "${appimageEntry}/bin/gnosis"; };
     compositorProbe = import ./engine/brave/compositor-probe.nix { inherit pkgs; };
     braveSeries = builtins.fromJSON (builtins.readFile ./engine/brave/patches/series.json);
     bravePatchChecker = pkgs.writeShellApplication {
@@ -42,7 +59,7 @@
       };
     }) braveSeries.sources);
   in {
-    packages.${system} = { default = package; appimage-entry = appimageEntry; gnosis = package; compositor-probe = compositorProbe; cef-sdk = package.cefSdk; brave-native-ui = nativeBrave; };
+    packages.${system} = { default = package; appimage = appimage; gnosis = package; compositor-probe = compositorProbe; cef-sdk = package.cefSdk; brave-native-ui = nativeBrave; };
     apps.${system} = {
       default = { type = "app"; program = "${package}/bin/gnosis"; };
       mcp = { type = "app"; program = "${package}/bin/gnosis-mcp"; };
