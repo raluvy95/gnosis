@@ -28,7 +28,7 @@ jobs:
         timeout-minutes: 10
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y weston
+          sudo apt-get install -y xvfb
           # Runner-only: Ubuntu blocks unprivileged user namespaces. Brave's sandbox stays on.
           if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
@@ -40,11 +40,13 @@ jobs:
           # The probe is requested only if Brave renders the page and runs its script.
           echo '<title>smoke</title><script>new Image().src = "/__ready"</script>' > "$work/site/index.html"
           python3 -m http.server 8765 --bind 127.0.0.1 --directory "$work/site" > "$work/site.log" 2>&1 &
-          export XDG_RUNTIME_DIR="$work/runtime" WAYLAND_DISPLAY=wayland-smoke
-          weston --backend=headless-backend.so --socket=wayland-smoke --idle-time=0 > "$work/weston.log" 2>&1 &
-          for attempt in $(seq 1 30); do test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" && break; sleep 1; done
+          # Hosted runners have no GPU render node, which the Wayland compositor
+          # requires. X11 mode skips it but starts Brave with the same sandbox.
+          export XDG_RUNTIME_DIR="$work/runtime" DISPLAY=:99
+          Xvfb "$DISPLAY" -screen 0 1280x800x24 -nolisten tcp > "$work/xvfb.log" 2>&1 &
+          for attempt in $(seq 1 30); do test -S /tmp/.X11-unix/X99 && break; sleep 1; done
           HOME="$work/home" TMPDIR="$work/tmp" APPIMAGE_EXTRACT_AND_RUN=1 \
-            GDK_BACKEND=wayland XDG_SESSION_TYPE=wayland GNOSIS_SOFTWARE_RENDERING=1 \
+            GDK_BACKEND=x11 XDG_SESSION_TYPE=x11 GNOSIS_SURFACE=x11 GSK_RENDERER=cairo GNOSIS_SOFTWARE_RENDERING=1 \
             dbus-run-session -- "$appimage" --private-instance http://127.0.0.1:8765/ > "$work/gnosis.log" 2>&1 &
           for attempt in $(seq 1 180); do
             if grep -q 'GET /__ready' "$work/site.log"; then
@@ -54,7 +56,7 @@ jobs:
             fi
             sleep 1
           done
-          tail -n 100 "$work/weston.log" "$work/gnosis.log" "$work/site.log"
+          tail -n 100 "$work/xvfb.log" "$work/gnosis.log" "$work/site.log"
           find "$work" /tmp -name '*stderr.log' -print -exec tail -n 60 {} \; 2>/dev/null
           exit 1
 
@@ -86,7 +88,7 @@ jobs:
           - Nix is not needed to run it.
           - Includes Mesa graphics drivers for Intel and AMD. NVIDIA's proprietary driver is not covered.
           - Needs unprivileged user namespaces. Brave's sandbox stays enabled.
-          - CI loaded a test page with software rendering. GPU rendering is not tested there.
+          - CI loaded a test page in X11 mode with software rendering. The default Wayland compositor and GPU rendering are not tested there.
           NOTES
           gh release create "appimage-$GITHUB_RUN_NUMBER" Gnosis-x86_64.AppImage SHA256SUMS \
             --target "$GITHUB_SHA" --title "Gnosis AppImage (build $GITHUB_RUN_NUMBER)" \
