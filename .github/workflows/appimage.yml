@@ -1,0 +1,26 @@
+name: Build AppImage
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  appimage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v27
+      - name: Bundle AppImage
+        run: |
+          nix bundle --bundler github:ralismark/nix-appimage .#appimage-entry \
+            --out-link result-appimage --show-trace --print-build-logs \
+            --option max-jobs 2 --option cores 2
+          cp -L result-appimage Gnosis-x86_64.AppImage
+          chmod +x Gnosis-x86_64.AppImage
+          ls -lh Gnosis-x86_64.AppImage
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Gnosis-x86_64-AppImage
+          path: Gnosis-x86_64.AppImage
+          if-no-files-found: error
+          compression-level: 0

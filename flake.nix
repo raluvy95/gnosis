@@ -6,6 +6,17 @@
     pkgs = import nixpkgs { inherit system; config.allowUnfree = true; };
     nativeBrave = import ./engine/brave/native-ui.nix { inherit pkgs; };
     package = import ./package.nix { inherit pkgs; brave = nativeBrave; };
+    # AppImage hosts have no /run/opengl-driver, so ship Mesa (Intel/AMD) in the bundle.
+    appimageEntry = pkgs.writeShellScriptBin "gnosis" ''
+      export LIBGL_DRIVERS_PATH=${pkgs.mesa}/lib/dri
+      export GBM_BACKENDS_PATH=${pkgs.mesa}/lib/gbm
+      export __EGL_VENDOR_LIBRARY_FILENAMES=${pkgs.mesa}/share/glvnd/egl_vendor.d/50_mesa.json
+      export VK_DRIVER_FILES=${pkgs.mesa}/share/vulkan/icd.d/intel_icd.x86_64.json:${pkgs.mesa}/share/vulkan/icd.d/radeon_icd.x86_64.json
+      for file in "$LIBGL_DRIVERS_PATH" "$GBM_BACKENDS_PATH" "$__EGL_VENDOR_LIBRARY_FILENAMES" ''${VK_DRIVER_FILES//:/ }; do
+        test -e "$file" || { echo "Missing bundled graphics driver: $file" >&2; exit 1; }
+      done
+      exec ${package}/bin/gnosis "$@"
+    '';
     compositorProbe = import ./engine/brave/compositor-probe.nix { inherit pkgs; };
     braveSeries = builtins.fromJSON (builtins.readFile ./engine/brave/patches/series.json);
     bravePatchChecker = pkgs.writeShellApplication {
@@ -31,7 +42,7 @@
       };
     }) braveSeries.sources);
   in {
-    packages.${system} = { default = package; gnosis = package; compositor-probe = compositorProbe; cef-sdk = package.cefSdk; brave-native-ui = nativeBrave; };
+    packages.${system} = { default = package; appimage-entry = appimageEntry; gnosis = package; compositor-probe = compositorProbe; cef-sdk = package.cefSdk; brave-native-ui = nativeBrave; };
     apps.${system} = {
       default = { type = "app"; program = "${package}/bin/gnosis"; };
       mcp = { type = "app"; program = "${package}/bin/gnosis-mcp"; };
