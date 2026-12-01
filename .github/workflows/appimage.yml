@@ -87,6 +87,7 @@ jobs:
 
           - Nix is not needed to run it.
           - Includes Mesa graphics drivers for Intel and AMD. NVIDIA's proprietary driver is not covered.
+          - GTK graphics offload is off by default to prevent flicker. Set \`GDK_DISABLE=\` (empty) to turn it back on.
           - Needs unprivileged user namespaces. Brave's sandbox stays enabled.
           - CI loaded a test page in X11 mode with software rendering. The default Wayland compositor and GPU rendering are not tested there.
           NOTES

@@ -15,6 +15,8 @@
       for file in "$LIBGL_DRIVERS_PATH" "$GBM_BACKENDS_PATH" "$__EGL_VENDOR_LIBRARY_FILENAMES" ''${VK_DRIVER_FILES//:/ }; do
         test -e "$file" || { echo "Missing bundled graphics driver: $file" >&2; exit 1; }
       done
+      # GTK graphics offload flickers (seen on KDE Wayland with Intel).
+      export GDK_DISABLE="''${GDK_DISABLE-offload}"
       exec ${package}/bin/gnosis "$@"
     '';
     # Pinned: newer launchers mount the store wrongly on hosts without /nix.
