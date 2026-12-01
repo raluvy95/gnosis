@@ -91,7 +91,7 @@ libephymisc = shared_library('ephymisc',
   install: true,
   install_dir: pkglibdir,
   build_rpath: meson.project_build_root() / 'engine',
-  install_rpath: pkglibdir + ':' + pkglibdir / 'cef'
+  install_rpath: pkglibdir
 )
 
 ephymisc_dep = declare_dependency(

@@ -304,6 +304,9 @@ public:
     if (!gnosis_brave_profile_prepare(profile.c_str(), &profile_error)) {
       g_warning("Brave profile preparation: %s", profile_error->message); g_error_free(profile_error); return;
     }
+    if (!gnosis_brave_profile_prepare_text(profile.c_str(), native_preferences.c_str(), &profile_error)) {
+      g_warning("Brave text preferences: %s", profile_error->message); g_clear_error(&profile_error);
+    }
     if (!ephemeral && webapp_keepassxc && adapter_enabled("keepassxc") && *GNOSIS_KEEPASSXC_DIR) {
       if (!gnosis_brave_profile_prepare_keepassxc(profile.c_str(), &profile_error)) {
         g_warning("KeePassXC integration: %s", profile_error->message); g_clear_error(&profile_error);

@@ -1,0 +1,63 @@
+name: Unit tests
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: unit-tests-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  meson:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v27
+      - name: Configure
+        # The dev shell supplies meson, node and Xvfb plus the package's build inputs.
+        run: |
+          nix develop --option max-jobs 2 --option cores 2 --command bash -euo pipefail -c '
+            meson setup build -Dunit_tests=enabled -Dgranite=disabled -Dman-pages=disabled \
+              -Dublock_dir="$UBLOCK_DIR" -Dkeepassxc_dir="$KEEPASSXC_DIR"
+          '
+      - name: Build the engine test programs
+        # Only the engine tests are built. The inherited upstream test suite in tests/
+        # is not ported to Brave yet, so building everything would fail for reasons
+        # unrelated to the change under test.
+        run: |
+          nix develop --command bash -euo pipefail -c '
+            ninja -C build \
+              engine/brave-session-preferences-test engine/edge-swipe-test engine/wayland-source-test \
+              engine/web-app-config-test engine/loopback-test engine/brave-keepassxc-pairing-store-test \
+              engine/brave-debug-adapters-test engine/brave-private-profile-test \
+              engine/brave-bundled-extension-test engine/gtk-x11-selection-clear-test \
+              engine/diagnostic-process-test engine/extension-permissions-test \
+              engine/engine-favicon-test engine/engine-origin-test
+          '
+      - name: Run the engine tests
+        run: |
+          nix develop --command bash -euo pipefail -c '
+            Xvfb :99 -screen 0 1280x800x24 -nolisten tcp > "$RUNNER_TEMP/xvfb.log" 2>&1 &
+            trap "kill $! 2>/dev/null || true" EXIT
+            for attempt in $(seq 1 30); do test -S /tmp/.X11-unix/X99 && break; sleep 1; done
+            export DISPLAY=:99 GDK_BACKEND=x11
+            tests=(
+              "Brave backend session preferences" "Touch edge navigation" "Nested Wayland idle dispatch"
+              web-app-config loopback
+              "Native extension popup owner" "Brave navigation target adapter" "KeePassXC shared associations"
+              "KeePassXC association store" "Brave debug adapters defaults" "Brave debug adapters overrides"
+              "Brave debug adapters invalid" "Brave private profile ownership" "Brave bundled extension updates"
+              "GTK X11 stale selection ownership" "Diagnostic process failures" "Extension host permissions"
+              "Engine favicon cache" "Engine origins"
+            )
+            meson test -C build --no-rebuild --print-errorlogs "${tests[@]}"
+          '
+      - name: Upload test logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: meson-testlog
+          path: build/meson-logs/

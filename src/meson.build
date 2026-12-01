@@ -181,7 +181,7 @@ libephymain = shared_library('ephymain',
   include_directories: libephymain_includes,
   install: true,
   install_dir: pkglibdir,
-  install_rpath: pkglibdir + ':' + pkglibdir / 'cef'
+  install_rpath: pkglibdir
 )
 
 ephymain_dep = declare_dependency(
@@ -197,7 +197,7 @@ ephy_profile_migrator = executable('ephy-profile-migrator',
   dependencies: ephymain_dep,
   install: true,
   install_dir: pkglibexecdir,
-  install_rpath: pkglibdir + ':' + pkglibdir / 'cef'
+  install_rpath: pkglibdir
 )
 
 
@@ -218,7 +218,7 @@ executable('epiphany-search-provider',
   dependencies: ephymain_dep,
   install: true,
   install_dir: libexecdir,
-  install_rpath: pkglibdir + ':' + pkglibdir / 'cef'
+  install_rpath: pkglibdir
 )
 
 webapp_codegen = gnome.gdbus_codegen('ephy-webapp-provider-generated',
@@ -238,7 +238,7 @@ executable('epiphany-webapp-provider',
   dependencies: ephymain_dep,
   install: true,
   install_dir: libexecdir,
-  install_rpath: pkglibdir + ':' + pkglibdir / 'cef'
+  install_rpath: pkglibdir
 )
 
 gresource_conf = configuration_data()
@@ -268,9 +268,8 @@ epiphany_sources = [
 
 epiphany = executable('gnosis',
   epiphany_sources,
-  include_directories: include_directories(get_option('cef_root')),
-  dependencies: [cef_dep, ephymain_dep],
+  dependencies: [ephymain_dep],
   build_rpath: meson.project_build_root() / 'engine',
   install: true,
-  install_rpath: pkglibdir + ':' + pkglibdir / 'cef'
+  install_rpath: pkglibdir
 )

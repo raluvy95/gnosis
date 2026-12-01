@@ -13,8 +13,3 @@ guint ephy_engine_response_get_status_code(EphyEngineResponse *);
 gint64 ephy_engine_response_get_content_length(EphyEngineResponse *);
 SoupMessageHeaders *ephy_engine_response_get_http_headers(EphyEngineResponse *);
 G_END_DECLS
-
-#ifdef __cplusplus
-#include "include/cef_response.h"
-EphyEngineResponse *ephy_engine_response_new(const std::string& uri, CefRefPtr<CefResponse>);
-#endif

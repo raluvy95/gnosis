@@ -61,7 +61,7 @@
       };
     }) braveSeries.sources);
   in {
-    packages.${system} = { default = package; appimage = appimage; gnosis = package; compositor-probe = compositorProbe; cef-sdk = package.cefSdk; brave-native-ui = nativeBrave; };
+    packages.${system} = { default = package; appimage = appimage; gnosis = package; compositor-probe = compositorProbe; brave-native-ui = nativeBrave; };
     apps.${system} = {
       default = { type = "app"; program = "${package}/bin/gnosis"; };
       mcp = { type = "app"; program = "${package}/bin/gnosis-mcp"; };
@@ -81,10 +81,8 @@
     devShells.${system}.default = pkgs.mkShell {
       inputsFrom = [ package ];
       packages = with pkgs; [ cmake ninja meson pkg-config python3 nodejs xorg-server imagemagick gdb xdotool ];
-      CEF_ROOT = package.cefSdk;
       UBLOCK_DIR = package.ublock;
       KEEPASSXC_DIR = package.keepassxcBrowser;
-      LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath package.cefSdk.buildInputs;
     };
   };
 }

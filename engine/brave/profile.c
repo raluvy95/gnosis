@@ -4,6 +4,7 @@
 #include <json-glib/json-glib.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -86,6 +87,94 @@ gboolean gnosis_brave_profile_prepare(const char *directory, GError **error) {
   g_free(json); json_node_free(root); g_free(path); return result && prepare_translation_preferences(directory, error);
 }
 
+
+static gboolean valid_language_tag(const char *tag) {
+  const size_t length = strlen(tag);
+  if (!length || length > 63) return FALSE;
+  for (size_t i = 0; i < length; i++)
+    if (!g_ascii_isalnum(tag[i]) && tag[i] != '-') return FALSE;
+  return TRUE;
+}
+
+/* Applies the GTK text preferences that Brave reads from its profile
+ * Preferences file. Brave reads them only when a profile process starts, so
+ * changes apply after Gnosis starts Brave again. Absent keys are not written. */
+gboolean gnosis_brave_profile_prepare_text(const char *directory, const char *preferences, GError **error) {
+  g_autoptr(JsonParser) input = json_parser_new();
+  if (!json_parser_load_from_data(input, preferences, -1, error)) return FALSE;
+  if (!JSON_NODE_HOLDS_OBJECT(json_parser_get_root(input))) {
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Brave text preferences are not a JSON object"); return FALSE;
+  }
+  JsonObject *values = json_node_get_object(json_parser_get_root(input));
+  JsonArray *languages = NULL;
+  if (json_object_has_member(values, "languages")) {
+    JsonNode *node = json_object_get_member(values, "languages");
+    if (!JSON_NODE_HOLDS_ARRAY(node)) {
+      g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Brave language preferences are not an array"); return FALSE;
+    }
+    languages = json_node_get_array(node);
+    for (guint i = 0; i < json_array_get_length(languages); i++) {
+      JsonNode *tag = json_array_get_element(languages, i);
+      if (!JSON_NODE_HOLDS_VALUE(tag) || json_node_get_value_type(tag) != G_TYPE_STRING ||
+          !valid_language_tag(json_node_get_string(tag))) {
+        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Brave language preferences contain an invalid tag"); return FALSE;
+      }
+    }
+  }
+  g_autofree char *profile = g_build_filename(directory, "Default", NULL);
+  if (g_mkdir_with_parents(profile, 0700) < 0) {
+    g_set_error(error, G_IO_ERROR, g_io_error_from_errno(errno), "Cannot create Brave profile"); return FALSE;
+  }
+  g_autofree char *path = g_build_filename(profile, "Preferences", NULL);
+  g_autoptr(JsonParser) parser = json_parser_new();
+  g_autoptr(JsonNode) root = NULL;
+  if (g_file_test(path, G_FILE_TEST_EXISTS)) {
+    if (!json_parser_load_from_file(parser, path, error)) return FALSE;
+    root = json_node_copy(json_parser_get_root(parser));
+  } else {
+    root = json_node_new(JSON_NODE_OBJECT); json_node_take_object(root, json_object_new());
+  }
+  if (!JSON_NODE_HOLDS_OBJECT(root)) {
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Brave Preferences is not a JSON object"); return FALSE;
+  }
+  JsonObject *prefs = json_node_get_object(root);
+  if (json_object_has_member(values, "spellCheck")) {
+    JsonObject *browser = object_member(prefs, "browser", error);
+    if (!browser) return FALSE;
+    json_object_set_boolean_member(browser, "enable_spellchecking", json_object_get_boolean_member_with_default(values, "spellCheck", TRUE));
+  }
+  if (json_object_has_member(values, "caretBrowsing")) {
+    JsonObject *settings = object_member(prefs, "settings", error);
+    JsonObject *a11y = settings ? object_member(settings, "a11y", error) : NULL;
+    JsonObject *caret = a11y ? object_member(a11y, "caretbrowsing", error) : NULL;
+    if (!caret) return FALSE;
+    json_object_set_boolean_member(caret, "enabled", json_object_get_boolean_member_with_default(values, "caretBrowsing", FALSE));
+  }
+  const char *charset = json_object_get_string_member_with_default(values, "charset", "");
+  if (*charset) {
+    JsonObject *intl = object_member(prefs, "intl", error);
+    if (!intl) return FALSE;
+    json_object_set_string_member(intl, "charset_default", charset);
+  }
+  if (languages && json_array_get_length(languages)) {
+    JsonObject *intl = object_member(prefs, "intl", error);
+    JsonObject *spellcheck = intl ? object_member(prefs, "spellcheck", error) : NULL;
+    if (!spellcheck) return FALSE;
+    g_autoptr(GString) joined = g_string_new(NULL);
+    JsonArray *dictionaries = json_array_new();
+    for (guint i = 0; i < json_array_get_length(languages); i++) {
+      const char *tag = json_array_get_string_element(languages, i);
+      if (i) g_string_append_c(joined, ',');
+      g_string_append(joined, tag);
+      json_array_add_string_element(dictionaries, tag);
+    }
+    json_object_set_string_member(intl, "accept_languages", joined->str);
+    json_object_set_string_member(intl, "selected_languages", joined->str);
+    json_object_set_array_member(spellcheck, "dictionaries", dictionaries);
+  }
+  g_autofree char *json = json_to_string(root, TRUE);
+  return g_file_set_contents_full(path, json, -1, G_FILE_SET_CONTENTS_CONSISTENT, 0600, error);
+}
 
 char *gnosis_brave_password_manager(const char *directory) {
   g_autofree char *path = g_build_filename(directory, "password-manager", NULL);

@@ -1,38 +1,73 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "ephy-engine-view.h"
+#include "ephy-engine-download.h"
 #include "ephy-engine-scheme.h"
 #include "ephy-engine-extensions.h"
-#include "ephy-engine-certificate.hpp"
 #include "select/application.hpp"
-#include "select/clipboard.hpp"
-#include "select/page-messages.hpp"
-#include "select/policy.hpp"
-#include "select/devtools.hpp"
 #include "select/process-dumps.hpp"
-#include "select/extension-runtime.hpp"
-#include "include/cef_app.h"
-#include "include/cef_parser.h"
-#include "include/cef_task.h"
-#include "include/cef_version_info.h"
-#include "include/cef_pack_strings.h"
-#include "include/cef_resource_bundle_handler.h"
 #include <algorithm>
 #include <cmath>
-#include <cstdlib>
-#include <filesystem>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <set>
 #include <vector>
 
 namespace {
-using Reply = std::function<void(CefRefPtr<CefDictionaryValue>, const std::string&)>;
+using Reply = std::function<void(JsonObject*, const std::string&)>;
+using JsonPtr = std::unique_ptr<JsonObject, decltype(&json_object_unref)>;
+
+JsonPtr new_object() { return JsonPtr(json_object_new(), &json_object_unref); }
+
+// Replies are borrowed from the page and are valid only during their callback.
+JsonObject* object_member(JsonObject* object, const char* name) {
+  if (!object || !json_object_has_member(object, name)) return nullptr;
+  auto* node = json_object_get_member(object, name);
+  return JSON_NODE_HOLDS_OBJECT(node) ? json_node_get_object(node) : nullptr;
+}
+JsonArray* array_member(JsonObject* object, const char* name) {
+  if (!object || !json_object_has_member(object, name)) return nullptr;
+  auto* node = json_object_get_member(object, name);
+  return JSON_NODE_HOLDS_ARRAY(node) ? json_node_get_array(node) : nullptr;
+}
+std::string string_member(JsonObject* object, const char* name) {
+  if (!object || !json_object_has_member(object, name)) return {};
+  auto* node = json_object_get_member(object, name);
+  if (!JSON_NODE_HOLDS_VALUE(node) || json_node_get_value_type(node) != G_TYPE_STRING) return {};
+  const char* value = json_node_get_string(node);
+  return value ? value : "";
+}
+int int_member(JsonObject* object, const char* name) {
+  return object ? int(json_object_get_int_member_with_default(object, name, 0)) : 0;
+}
+bool bool_member(JsonObject* object, const char* name) {
+  return object && json_object_get_boolean_member_with_default(object, name, false);
+}
+std::string serialize(JsonObject* object) {
+  auto* node = json_node_new(JSON_NODE_OBJECT);
+  json_node_set_object(node, object);
+  char* json = json_to_string(node, false);
+  std::string text = json;
+  g_free(json);
+  json_node_free(node);
+  return text;
+}
+// Owned deep copy of a borrowed reply, so fields can be dropped before it is returned.
+JsonPtr clone_object(JsonObject* object) {
+  const auto text = serialize(object);
+  JsonPtr copy(nullptr, &json_object_unref);
+  g_autoptr(JsonParser) parser = json_parser_new();
+  if (json_parser_load_from_data(parser, text.c_str(), text.size(), nullptr)) {
+    auto* root = json_parser_get_root(parser);
+    if (JSON_NODE_HOLDS_OBJECT(root)) copy.reset(json_object_ref(json_node_get_object(root)));
+  }
+  return copy;
+}
+
 class ScriptEvaluation;
-class Protocol final : public CefDevToolsMessageObserver {
+class Protocol final : public std::enable_shared_from_this<Protocol> {
 public:
-  CefRefPtr<CefBrowser> browser;
   std::weak_ptr<GnosisBrave::Page> brave;
-  CefRefPtr<CefRegistration> registration;
   std::map<int, Reply> pending;
   std::map<ScriptEvaluation*, std::weak_ptr<ScriptEvaluation>> evaluations;
   void notify_evaluations();
@@ -41,61 +76,50 @@ public:
   std::map<int, Context> contexts;
   std::string main_frame;
   guint64 document_epoch = 0;
-  int send(const char* method, CefRefPtr<CefDictionaryValue> args, Reply done = {}) {
-    if (auto page = brave.lock()) {
-      const int id = next_devtools_message_id();
-      if (done) pending[id] = std::move(done);
-      auto value = CefValue::Create();
-      if (args) value->SetDictionary(args->Copy(false));
-      const auto params = args ? CefWriteJSON(value, JSON_WRITER_DEFAULT).ToString() : "{}";
-      CefRefPtr<Protocol> current = this;
-      page->command(method, params, [current, id](JsonObject* result, const std::string& error) {
-        auto found = current->pending.find(id); if (found == current->pending.end()) return;
-        auto callback = std::move(found->second); current->pending.erase(found);
-        CefRefPtr<CefDictionaryValue> converted;
-        if (result) {
-          auto* node = json_node_new(JSON_NODE_OBJECT); json_node_set_object(node, result);
-          char* json = json_to_string(node, false);
-          auto value = CefParseJSON(json, JSON_PARSER_RFC); if (value && value->GetType() == VTYPE_DICTIONARY) converted = value->GetDictionary();
-          g_free(json); json_node_free(node);
-        }
-        callback(converted, error);
-      });
-      return id;
-    }
-    if (!browser) { if (done) done(nullptr, "Browser is not ready"); return 0; }
-    int id = next_devtools_message_id();
+  int send(const char* method, JsonObject* args = nullptr, Reply done = {}) {
+    auto page = brave.lock();
+    if (!page) { if (done) done(nullptr, "Browser is not ready"); return 0; }
+    const int id = next_id_++;
     if (done) pending[id] = std::move(done);
-    if (!send_devtools_method(browser, id, method, args)) fail(id, "Chromium rejected the operation");
+    const std::string params = args ? serialize(args) : std::string("{}");
+    auto current = shared_from_this();
+    page->command(method, params, [current, id](JsonObject* result, const std::string& error) {
+      auto found = current->pending.find(id);
+      if (found == current->pending.end()) return;
+      auto callback = std::move(found->second);
+      current->pending.erase(found);
+      callback(result, error);
+    });
     return id;
   }
-  void OnDevToolsEvent(CefRefPtr<CefBrowser>, const CefString& method, const void* json, size_t size) override {
+  // Page events arrive as borrowed CDP parameters from the Brave page.
+  void on_event(const std::string& method, JsonObject* args) {
     if (method != "Runtime.executionContextCreated" && method != "Runtime.executionContextDestroyed" &&
         method != "Runtime.executionContextsCleared" && method != "Page.frameNavigated" &&
         method != "Page.navigatedWithinDocument") return;
-    auto value = CefParseJSON(static_cast<const char*>(json), size, JSON_PARSER_RFC);
-    auto args = value && value->GetType() == VTYPE_DICTIONARY ? value->GetDictionary() : nullptr;
     if (!args) return;
     if (method == "Page.navigatedWithinDocument") {
-      if (args->GetString("frameId").ToString() == main_frame && on_same_document) {
-        // Sending another DevTools command inside its event dispatch is reentrant.
+      if (string_member(args, "frameId") == main_frame && on_same_document) {
+        // Running the handler inside its event dispatch would re-enter the page protocol.
         g_idle_add_full(G_PRIORITY_DEFAULT, +[](gpointer p) -> gboolean {
-          auto current = *static_cast<CefRefPtr<Protocol>*>(p);
-          if (current->browser && current->on_same_document) current->on_same_document();
+          auto current = *static_cast<std::shared_ptr<Protocol>*>(p);
+          if (current->on_same_document) current->on_same_document();
           return G_SOURCE_REMOVE;
-        }, new CefRefPtr<Protocol>(this), +[](gpointer p) { delete static_cast<CefRefPtr<Protocol>*>(p); });
+        }, new std::shared_ptr<Protocol>(shared_from_this()), +[](gpointer p) {
+          delete static_cast<std::shared_ptr<Protocol>*>(p);
+        });
       }
       return;
     }
     if (method == "Runtime.executionContextCreated") {
-      auto context = args->GetDictionary("context");
-      auto aux = context ? context->GetDictionary("auxData") : nullptr;
+      auto* context = object_member(args, "context");
+      auto* aux = object_member(context, "auxData");
       if (context && aux)
-        contexts[context->GetInt("id")] = {aux->GetString("frameId"), context->GetString("uniqueId"), aux->GetBool("isDefault")};
+        contexts[int_member(context, "id")] = {string_member(aux, "frameId"), string_member(context, "uniqueId"), bool_member(aux, "isDefault")};
     } else if (method == "Runtime.executionContextDestroyed") {
-      auto it = contexts.find(args->GetInt("executionContextId"));
-      if (it != contexts.end() && (!args->HasKey("executionContextUniqueId") ||
-          it->second.unique == args->GetString("executionContextUniqueId").ToString())) {
+      auto it = contexts.find(int_member(args, "executionContextId"));
+      if (it != contexts.end() && (!json_object_has_member(args, "executionContextUniqueId") ||
+          it->second.unique == string_member(args, "executionContextUniqueId"))) {
         if (it->second.main && it->second.frame == main_frame) ++document_epoch;
         contexts.erase(it);
       }
@@ -103,55 +127,36 @@ public:
       contexts.clear();
       ++document_epoch;
     } else if (method == "Page.frameNavigated") {
-      auto frame = args->GetDictionary("frame");
-      if (frame && !frame->HasKey("parentId")) {
-        main_frame = frame->GetString("id");
+      auto* frame = object_member(args, "frame");
+      if (frame && !json_object_has_member(frame, "parentId")) {
+        main_frame = string_member(frame, "id");
         ++document_epoch;
       }
     }
     if (method != "Runtime.executionContextCreated") notify_evaluations();
   }
-  void OnDevToolsMethodResult(CefRefPtr<CefBrowser>, int id, bool ok, const void* json, size_t size) override {
-    auto it = pending.find(id);
-    if (it == pending.end()) return;
-    auto value = CefParseJSON(static_cast<const char*>(json), size, JSON_PARSER_RFC);
-    auto result = value && value->GetType() == VTYPE_DICTIONARY ? value->GetDictionary() : nullptr;
-    struct Delivery { CefRefPtr<Protocol> protocol; int id; CefRefPtr<CefDictionaryValue> result; bool ok; };
-    g_idle_add_full(G_PRIORITY_DEFAULT, +[](gpointer p) -> gboolean {
-      auto* d = static_cast<Delivery*>(p);
-      auto it = d->protocol->pending.find(d->id);
-      if (it != d->protocol->pending.end()) {
-        auto done = std::move(it->second); d->protocol->pending.erase(it);
-        auto error = d->result ? d->result->GetString("message").ToString() : "";
-        done(d->result, d->ok ? "" : error.empty() ? "Chromium rejected the operation" : error);
-      }
-      return G_SOURCE_REMOVE;
-    }, new Delivery{this, id, result, ok}, +[](gpointer p) { delete static_cast<Delivery*>(p); });
-  }
-  void fail(int id, const char *message) {
+  void fail(int id, const char* message) {
     auto it = pending.find(id);
     if (it == pending.end()) return;
     auto done = std::move(it->second); pending.erase(it);
     done(nullptr, message);
   }
-  void cancel_pending(const char *message) {
+  void cancel_pending(const char* message) {
     auto calls = std::move(pending);
     for (auto& [id, reply] : calls) reply(nullptr, message);
   }
   void stop() {
-    registration = nullptr; browser = nullptr; brave.reset();
+    brave.reset();
     on_same_document = nullptr;
     contexts.clear();
     cancel_pending("Tab was closed");
   }
 private:
-  IMPLEMENT_REFCOUNTING(Protocol);
+  int next_id_ = 1;
 };
 struct ViewData;
 Application* runtime = nullptr;
 std::vector<ViewData*> views;
-CefRefPtr<CefApp> cef_app;
-guint pump = 0;
 }
 
 struct _EphyEngineHistoryItem { GObject parent; char* uri; char* title; int id; bool alternate; };
@@ -226,8 +231,8 @@ struct ViewData {
   EphyEngineView* self;
   GWeakRef extension_owner;
   Window host;
-  CefRefPtr<Browser> browser;
-  CefRefPtr<Protocol> protocol;
+  std::shared_ptr<Browser> browser;
+  std::shared_ptr<Protocol> protocol;
   EphyEngineHistory* history;
   EphyEngineFind* find;
   EphyEngineInspector* inspector;
@@ -243,21 +248,15 @@ struct ViewData {
   bool native_popup = false;
   GdkTexture* favicon = nullptr;
   std::string uri, title, charset;
-  std::string user_agent_override;
-  bool has_user_agent_override = false;
   bool loading = false, muted = false, disposed = false, detached = false;
   GCancellable* external_uri = nullptr;
-  guint extension_context_timer = 0;
-  std::string extension_context_visit;
-  bool extension_context_reload_used = false;
-  guint64 extension_context_generation = 0;
   double progress = 0, zoom = 1;
   explicit ViewData(EphyEngineView* view) : self(view), host(*runtime) {
     g_weak_ref_init(&extension_owner, nullptr);
-    browser = new Browser("about:blank", g_getenv("GNOSIS_SOFTWARE_RENDERING") || !ephy_engine_settings_get_hardware_acceleration());
+    browser = std::make_shared<Browser>("about:blank");
     browser->host = &host;
     settings = EPHY_ENGINE_SETTINGS(g_object_ref(ephy_engine_settings_get_default()));
-    protocol = new Protocol;
+    protocol = std::make_shared<Protocol>();
     protocol->on_same_document = [this] { if (!disposed) update_history(false); };
     history = reinterpret_cast<EphyEngineHistory*>(g_object_new(ephy_engine_history_get_type(), nullptr)); history->view = this;
     find = reinterpret_cast<EphyEngineFind*>(g_object_new(ephy_engine_find_get_type(), nullptr)); find->view = this;
@@ -287,7 +286,7 @@ struct ViewData {
       g_signal_emit_by_name(self, "open-new-uri", uri.c_str(), &handled);
       return bool(handled);
     };
-    browser->on_create_popup = [this](const std::string&, const CefPopupFeatures& features) -> CefRefPtr<Browser> {
+    browser->on_create_popup = [this](const std::string&) -> std::shared_ptr<Browser> {
       if (disposed || detached) return nullptr;
       g_autoptr(EphyEngineView) keep_alive = EPHY_ENGINE_VIEW(g_object_ref(self));
       g_autoptr(EphyEngineView) owner = browser->is_extension_popup ?
@@ -296,10 +295,8 @@ struct ViewData {
           !gtk_widget_get_root(GTK_WIDGET(owner)) ||
           (browser->is_extension_popup && data(owner)->host.private_mode)) return nullptr;
       auto *parent = data(owner);
-      EphyEnginePopupProperties properties{
-        {features.x, features.y, features.width, features.height},
-        features.xSet, features.ySet, features.widthSet, features.heightSet, features.isPopup
-      };
+      // The Brave page reports no window.open geometry, so the request carries none.
+      EphyEnginePopupProperties properties{};
       GtkWidget *child = nullptr;
       parent->creating_popup = true;
       g_signal_emit_by_name(owner, "create-popup", &properties, &child);
@@ -318,15 +315,6 @@ struct ViewData {
       g_autoptr(EphyEngineView) keep_alive = EPHY_ENGINE_VIEW(g_object_ref(self));
       g_signal_emit_by_name(self, "ready-to-show");
     };
-    browser->on_contents_bounds_change = [this](const CefRect& bounds) {
-      if (!native_popup || disposed || detached || !popup_properties.is_popup) return;
-      popup_properties.geometry = {bounds.x, bounds.y, bounds.width, bounds.height};
-      popup_properties.x_set = popup_properties.y_set = true;
-      popup_properties.width_set = popup_properties.height_set = true;
-      g_autoptr(EphyEngineView) keep_alive = EPHY_ENGINE_VIEW(g_object_ref(self));
-      g_signal_emit_by_name(self, "popup-geometry-changed");
-    };
-
     browser->on_page_message = [this](const std::string& url, const std::string& name, const std::string& payload) {
       if (disposed || detached || !page_message_handlers.contains(name) ||
           (!alternate_uris.contains(url) && !url.starts_with("ephy-about:"))) return;
@@ -379,53 +367,13 @@ struct ViewData {
         g_object_notify(G_OBJECT(self), "favicon");
     };
     browser->on_closed = [this] { gboolean handled = FALSE; g_signal_emit_by_name(self, "close", &handled); };
-    browser->prepare_navigation = [this] { apply_user_agent(); };
     browser->on_load_start = [this](const std::string& url) {
       cancel_external_uri();
-      stop_extension_context_probe();
-      ++extension_context_generation;
-      const auto visit = url.substr(0, url.find('#'));
-      if (extension_context_visit != visit) {
-        extension_context_visit = visit;
-        extension_context_reload_used = false;
-      }
       g_clear_object(&resource);
       resource = new_resource(self, visible_uri(url).c_str());
       g_signal_emit_by_name(self, "load-changed", WEBKIT_LOAD_STARTED);
     };
-    browser->on_response = [this](const auto& uri, auto response) {
-      g_free(resource->uri); resource->uri = g_strdup(visible_uri(uri).c_str());
-      g_clear_object(&resource->response);
-      resource->response = ephy_engine_response_new(uri, response);
-    };
-    browser->on_resource_complete = [this](const std::string& uri, CefRefPtr<CefResponse> response) {
-      if (disposed || detached) return;
-      auto signal = g_signal_lookup("resource-response", EPHY_TYPE_ENGINE_VIEW);
-      if (!g_signal_has_handler_pending(self, signal, 0, TRUE)) return;
-      g_autoptr(EphyEngineView) keep_alive = EPHY_ENGINE_VIEW(g_object_ref(self));
-      g_autoptr(EphyEngineResponse) native_response = ephy_engine_response_new(uri, response);
-      g_signal_emit_by_name(self, "resource-response", uri.c_str(), native_response);
-    };
     browser->on_load_end = [this](int) {
-      probe_extension_context();
-      if (browser->cef_browser() && browser->url.starts_with("chrome-extension://") && !browser->is_extension_popup && browser->native_tab_id < 0) {
-        auto args = CefDictionaryValue::Create();
-        args->SetString("expression", "new Promise(resolve => chrome.tabs.getCurrent(tab => { const error = chrome.runtime.lastError; resolve(error ? -1 : tab?.id ?? -1); }))");
-        args->SetBool("awaitPromise", true); args->SetBool("returnByValue", true);
-        auto document = std::shared_ptr<EphyEngineResource>(static_cast<EphyEngineResource *>(g_object_ref(resource)),
-          [](auto *resource) { g_object_unref(resource); });
-        const auto epoch = protocol->document_epoch, generation = extension_context_generation;
-        const int browser_id = browser->cef_browser()->GetIdentifier();
-        protocol->send("Runtime.evaluate", args, [document, epoch, generation, browser_id](auto reply, const auto& error) {
-          g_autoptr(EphyEngineView) view = EPHY_ENGINE_VIEW(g_weak_ref_get(&document->view));
-          if (!view || !error.empty() || !reply) return;
-          auto *current = data(view);
-          if (current->resource != document.get() || !current->extension_context_current(epoch, generation, browser_id)) return;
-          auto result = reply->GetDictionary("result");
-          if (result && result->GetString("type") == "number" && result->GetInt("value") >= 0)
-            current->browser->native_tab_id = result->GetInt("value");
-        });
-      }
       update_history();
     };
     browser->on_load_error = [this](const std::string& url, const std::string& message) {
@@ -436,19 +384,7 @@ struct ViewData {
       g_signal_emit_by_name(self, "load-failed", WEBKIT_LOAD_STARTED, url.c_str(), error, &handled);
       return bool(handled);
     };
-    browser->on_tls_error = [this](const std::string& url, CefRefPtr<CefSSLInfo> info) {
-      if (disposed || detached || !info) return false;
-      auto certificate = info->GetX509Certificate();
-      g_autoptr(GTlsCertificate) tls = ephy_engine_certificate_to_tls(certificate);
-      if (!tls) return false;
-      auto errors = ephy_engine_certificate_errors(info->GetCertStatus(), certificate);
-      if (!errors) errors = G_TLS_CERTIFICATE_GENERIC_ERROR;
-      g_autoptr(EphyEngineView) keep_alive = EPHY_ENGINE_VIEW(g_object_ref(self));
-      gboolean handled = false;
-      g_signal_emit_by_name(self, "load-failed-with-tls-errors", url.c_str(), tls, errors, &handled);
-      return bool(handled);
-    };
-    host.open_tab = [this](const std::string& url, bool active, bool defer) -> CefRefPtr<Browser> {
+    host.open_tab = [this](const std::string& url, bool active, bool defer) -> std::shared_ptr<Browser> {
       g_autoptr(EphyEngineView) owner = browser->is_extension_popup ?
         EPHY_ENGINE_VIEW(g_weak_ref_get(&extension_owner)) : EPHY_ENGINE_VIEW(g_object_ref(self));
       if (!owner || data(owner)->disposed || (browser->is_extension_popup && (data(owner)->host.private_mode || !gtk_widget_get_root(GTK_WIDGET(owner))))) return nullptr;
@@ -469,87 +405,6 @@ struct ViewData {
     g_autoptr(GCancellable) pending = external_uri;
     external_uri = nullptr;
     if (pending) g_cancellable_cancel(pending);
-  }
-  void stop_extension_context_probe() {
-    if (extension_context_timer) { g_source_remove(extension_context_timer); extension_context_timer = 0; }
-  }
-  bool extension_context_current(guint64 epoch, guint64 generation, int browser_id) {
-    if (disposed || detached || host.private_mode || browser->closing || protocol->document_epoch != epoch ||
-        extension_context_generation != generation ||
-        !browser->cef_browser() || browser->cef_browser()->GetIdentifier() != browser_id ||
-        !gtk_widget_get_root(GTK_WIDGET(self))) return false;
-    if (browser->is_extension_popup) {
-      g_autoptr(EphyEngineView) owner = EPHY_ENGINE_VIEW(g_weak_ref_get(&extension_owner));
-      if (!owner || data(owner)->disposed || data(owner)->host.private_mode ||
-          !gtk_widget_get_root(GTK_WIDGET(owner))) return false;
-    }
-    return true;
-  }
-  void probe_extension_context() {
-    stop_extension_context_probe();
-    if (extension_context_reload_used || !browser->url.starts_with("chrome-extension://") ||
-        !browser->cef_browser() || !runtime) return;
-    const auto id = browser->url.substr(19, browser->url.find('/', 19) - 19);
-    if (!runtime->extension_host->extension_ids.contains(id)) return;
-    struct Probe {
-      GWeakRef view;
-      guint64 epoch, generation;
-      gint64 deadline = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
-      int browser;
-      unsigned checks = 0;
-      bool pending = false;
-      Probe(ViewData *owner) : epoch(owner->protocol->document_epoch), generation(owner->extension_context_generation), browser(owner->browser->cef_browser()->GetIdentifier()) {
-        g_weak_ref_init(&view, owner->self);
-      }
-      ~Probe() { g_weak_ref_clear(&view); }
-    };
-    auto state = std::make_shared<Probe>(this);
-    extension_context_timer = g_timeout_add_full(G_PRIORITY_DEFAULT, 250, +[](gpointer pointer) -> gboolean {
-      auto state = *static_cast<std::shared_ptr<Probe> *>(pointer);
-      g_autoptr(EphyEngineView) view = EPHY_ENGINE_VIEW(g_weak_ref_get(&state->view));
-      if (!view) return G_SOURCE_REMOVE;
-      auto *current = data(view);
-      if (!current->extension_context_current(state->epoch, state->generation, state->browser) || state->checks >= 20 || g_get_monotonic_time() > state->deadline) {
-        current->extension_context_timer = 0;
-        return G_SOURCE_REMOVE;
-      }
-      if (state->pending) return G_SOURCE_CONTINUE;
-      state->pending = true; ++state->checks;
-      auto args = CefDictionaryValue::Create();
-      args->SetString("expression", R"JS((()=>{try {
-        if (typeof chrome?.runtime?.getURL !== 'function' || typeof chrome.runtime.getManifest !== 'function') return false;
-        chrome.runtime.getURL(''); chrome.runtime.getManifest(); return false;
-      } catch(error) { return error?.message === 'Extension context invalidated.'; }})())JS");
-      args->SetBool("returnByValue", true);
-      current->protocol->send("Runtime.evaluate", args, [state](auto reply, const auto& error) {
-        state->pending = false;
-        g_autoptr(EphyEngineView) view = EPHY_ENGINE_VIEW(g_weak_ref_get(&state->view));
-        if (!view) return;
-        auto *current = data(view);
-        if (!current->extension_context_current(state->epoch, state->generation, state->browser) || current->extension_context_reload_used ||
-            !error.empty() || !reply || reply->HasKey("exceptionDetails")) return;
-        auto result = reply->GetDictionary("result");
-        if (!result || result->GetString("type") != "boolean" || !result->GetBool("value")) return;
-        // Extension self-reloads invalidate existing native bindings; one reload reconnects the document.
-        current->extension_context_reload_used = true;
-        if (runtime && runtime->render_test) g_print("CEF explicit native extension context invalidation: reloading once\n");
-        current->stop_extension_context_probe();
-        current->browser->reload();
-      });
-      return G_SOURCE_CONTINUE;
-    }, new std::shared_ptr<Probe>(std::move(state)), +[](gpointer pointer) {
-      delete static_cast<std::shared_ptr<Probe> *>(pointer);
-    });
-  }
-  void apply_user_agent() {
-    if (!protocol->browser || disposed) return;
-    g_autofree char *agent = has_user_agent_override ? g_strdup(user_agent_override.c_str()) : ephy_engine_settings_dup_user_agent();
-    auto args = CefDictionaryValue::Create(); args->SetString("userAgent", agent ? agent : "");
-    // Chromium applies the network override synchronously; its renderer reply needs a document.
-    protocol->send("Emulation.setUserAgentOverride", args, [this](auto, const auto& error) {
-      if (disposed) return;
-      if (!error.empty()) g_warning("Could not apply Chromium user agent: %s", error.c_str());
-    });
   }
   void changed() {
     if (disposed) return;
@@ -586,23 +441,8 @@ struct ViewData {
       };
       auto current = protocol;
       page->event = [current](const std::string& method, JsonObject* params) {
-        auto* node = json_node_new(JSON_NODE_OBJECT); json_node_set_object(node, params);
-        char* json = json_to_string(node, false);
-        current->OnDevToolsEvent(nullptr, method, json, strlen(json));
-        g_free(json); json_node_free(node);
+        current->on_event(method, params);
       };
-    }
-    if (browser->cef_browser() && !protocol->browser) {
-      protocol->browser = browser->cef_browser();
-      protocol->registration = protocol->browser->GetHost()->AddDevToolsMessageObserver(protocol);
-      protocol->send("Page.enable", nullptr);
-      protocol->send("Runtime.enable", nullptr);
-      auto current = protocol;
-      protocol->send("Page.getFrameTree", nullptr, [current](auto reply, const auto&) {
-        auto tree = reply ? reply->GetDictionary("frameTree") : nullptr;
-        auto frame = tree ? tree->GetDictionary("frame") : nullptr;
-        if (frame) current->main_frame = frame->GetString("id");
-      });
     }
     if (uri != visible_uri(browser->url)) { uri = visible_uri(browser->url); g_object_notify(G_OBJECT(self), "uri"); }
     if (title != browser->name) { title = browser->name; g_object_notify(G_OBJECT(self), "title"); }
@@ -613,36 +453,28 @@ struct ViewData {
   void update_history(bool load_events = true) {
     auto expected = std::shared_ptr<EphyEngineResource>(static_cast<EphyEngineResource*>(g_object_ref(resource)),
       [](auto *resource) { g_object_unref(resource); });
-    protocol->send("Page.getNavigationHistory", nullptr, [this, expected, load_events](auto reply, const auto& error) {
+    protocol->send("Page.getNavigationHistory", nullptr, [this, expected, load_events](JsonObject* reply, const std::string& error) {
       if (disposed || resource != expected.get()) return;
       g_autoptr(EphyEngineView) keep_alive = EPHY_ENGINE_VIEW(g_object_ref(self));
-      auto entry = browser->cef_browser() ? browser->cef_browser()->GetHost()->GetVisibleNavigationEntry() : nullptr;
-      const bool restored = entry && (entry->GetTransitionType() & TT_FORWARD_BACK_FLAG);
-      if (error.empty() && reply && reply->HasKey("entries")) {
+      if (error.empty() && reply && json_object_has_member(reply, "entries")) {
         for (auto* item : *history->items) g_object_unref(item);
         history->items->clear();
-        history->current = reply->GetInt("currentIndex");
-        auto entries = reply->GetList("entries");
+        history->current = int_member(reply, "currentIndex");
+        auto* entries = array_member(reply, "entries");
         std::set<int> ids;
-        for (size_t i = 0; i < entries->GetSize(); i++) {
-          auto entry = entries->GetDictionary(i);
+        for (guint i = 0; entries && i < json_array_get_length(entries); i++) {
+          auto* entry = json_array_get_object_element(entries, i);
           auto* item = reinterpret_cast<EphyEngineHistoryItem*>(g_object_new(ephy_engine_history_item_get_type(), nullptr));
-          auto url = entry->GetString("url").ToString();
+          auto url = string_member(entry, "url");
           if (auto page = browser->brave_page()) url = page->canonical_uri(url);
           item->uri = g_strdup(visible_uri(url).c_str());
           item->alternate = alternate_uris.contains(url);
-          item->title = g_strdup(entry->GetString("title").ToString().c_str());
-          item->id = entry->GetInt("id"); history->items->push_back(item);
+          item->title = g_strdup(string_member(entry, "title").c_str());
+          item->id = int_member(entry, "id"); history->items->push_back(item);
           ids.insert(item->id);
-          if (static_cast<int>(i) == history->current) {
-            if (resource->response) {
-              auto& cached = history_responses[item->id];
-              g_set_object(&cached, resource->response);
-            } else if (auto found = history_responses.find(item->id); restored && found != history_responses.end()) {
-              // Restoring from Chromium's page cache does not run network callbacks.
-              g_set_object(&resource->response, found->second);
-              g_free(resource->uri); resource->uri = g_strdup(ephy_engine_response_get_uri(found->second));
-            }
+          if (static_cast<int>(i) == history->current && resource->response) {
+            auto& cached = history_responses[item->id];
+            g_set_object(&cached, resource->response);
           }
         }
         for (auto it = history_responses.begin(); it != history_responses.end();) {
@@ -660,7 +492,6 @@ struct ViewData {
   }
   ~ViewData() {
     cancel_external_uri();
-    stop_extension_context_probe();
     std::erase(views, this);
     g_weak_ref_clear(&extension_owner);
     protocol->stop();
@@ -694,7 +525,6 @@ static void ephy_engine_web_view_class_init(EphyEngineViewClass* klass) {
     auto *view = data(EPHY_ENGINE_VIEW(widget));
     view->detached = true;
     view->cancel_external_uri();
-    view->stop_extension_context_probe();
     view->browser->cancel_permissions();
     view->browser->cancel_authentication();
     // Pending GTasks retain their source widget, so disposal alone cannot cancel them.
@@ -711,7 +541,7 @@ static void ephy_engine_web_view_class_init(EphyEngineViewClass* klass) {
     auto* d = data(EPHY_ENGINE_VIEW(object));
     if (d && !d->disposed) {
       d->cancel_external_uri();
-      d->disposed = true; d->stop_extension_context_probe(); d->protocol->stop(); d->browser->detach_callbacks(); d->browser->close(); d->browser->host = nullptr;
+      d->disposed = true; d->protocol->stop(); d->browser->detach_callbacks(); d->browser->close(); d->browser->host = nullptr;
       if (gtk_widget_get_parent(d->browser->widget())) gtk_widget_unparent(d->browser->widget());
     }
     G_OBJECT_CLASS(ephy_engine_web_view_parent_class)->dispose(object);
@@ -749,7 +579,6 @@ static void ephy_engine_web_view_class_init(EphyEngineViewClass* klass) {
       g_set_object(reinterpret_cast<GObject**>(&d->session), G_OBJECT(session ? session : ephy_engine_session_get_default()));
       d->host.session = d->session;
       d->host.private_mode = ephy_engine_session_is_ephemeral(d->session);
-      d->host.context = ephy_engine_session_context(d->session);
       break;
     }
     case P_UCM: set_object(reinterpret_cast<GObject**>(&d->ucm), value); break;
@@ -763,7 +592,6 @@ static void ephy_engine_web_view_class_init(EphyEngineViewClass* klass) {
       if (related) {
         g_set_object(reinterpret_cast<GObject**>(&d->session), G_OBJECT(data(related)->session));
         d->host.session = d->session;
-        d->host.context = data(related)->host.context;
         d->host.private_mode = data(related)->host.private_mode;
         d->browser->defer_start = data(related)->creating_popup;
       }
@@ -822,124 +650,12 @@ static void ephy_engine_web_view_init(EphyEngineView* view) {
   static_cast<EphyEngineViewPrivate*>(ephy_engine_web_view_get_instance_private(view))->data = new ViewData(view);
 }
 
-namespace {
-class Engine final : public CefApp, public CefBrowserProcessHandler, public CefResourceBundleHandler {
-public:
-  std::string extension_paths;
-  bool diagnostic = false;
-  CefRefPtr<CefBrowserProcessHandler> GetBrowserProcessHandler() override { return this; }
-  CefRefPtr<CefResourceBundleHandler> GetResourceBundleHandler() override { return this; }
-  bool GetLocalizedString(int id, CefString& value) override {
-    if (id != IDS_PRODUCT_NAME) return false;
-    value = "Gnosis";
-    return true;
-  }
-  bool GetDataResource(int, void*&, size_t&) override { return false; }
-  bool GetDataResourceForScale(int, ScaleFactor, void*&, size_t&) override { return false; }
-  CefRefPtr<CefRenderProcessHandler> GetRenderProcessHandler() override { return renderer_; }
-  void OnBeforeCommandLineProcessing(const CefString& process, CefRefPtr<CefCommandLine> command) override {
-    if (!process.empty()) return;
-    configure_extensions(command, extension_paths);
-    command->AppendSwitch("disable-chrome-login-prompt");
-    if (diagnostic) command->AppendSwitchWithValue("password-store", "basic");
-    command->AppendSwitchWithValue("ozone-platform", g_getenv("WAYLAND_DISPLAY") ? "wayland" : "x11");
-    // Dawn needs Chromium's Vulkan context on Linux; keep its adapter blocklist.
-    auto features = command->GetSwitchValue("enable-features").ToString();
-    command->AppendSwitchWithValue("enable-features", features + ",WebGPUService,Vulkan,VulkanFromANGLE");
-    if (!command->HasSwitch("use-angle")) command->AppendSwitchWithValue("use-angle", "vulkan");
-    ephy_engine_settings_configure_command_line(command);
-  }
-  void OnRegisterCustomSchemes(CefRawPtr<CefSchemeRegistrar> registrar) override { ephy_engine_register_schemes(registrar); }
-  void OnRegisterCustomPreferences(cef_preferences_type_t type, CefRawPtr<CefPreferenceRegistrar> registrar) override {
-    ephy_engine_sessions_register_preferences(type, registrar);
-  }
-  void OnContextInitialized() override { ephy_engine_sessions_initialize(); enable_extension_developer_mode(); ephy_engine_install_scheme_handlers(); }
-private:
-  CefRefPtr<CefRenderProcessHandler> renderer_ = PageMessages::renderer_handler();
-  IMPLEMENT_REFCOUNTING(Engine);
-};
-CefRefPtr<Engine> engine;
-}
 char* ephy_engine_dup_version_info() {
-  cef_version_info_t version{};
-  version.size = sizeof(version);
-  cef_version_info_all(&version);
-  return g_strdup_printf("CEF %d.%d.%d\nChromium %d.%d.%d.%d",
-    version.cef_version_major, version.cef_version_minor, version.cef_version_patch,
-    version.chrome_version_major, version.chrome_version_minor,
-    version.chrome_version_build, version.chrome_version_patch);
+  const char* version = g_getenv("GNOSIS_BRAVE_VERSION");
+  return g_strdup_printf("Brave %s", version && *version ? version : "unknown");
 }
 JsonArray *ephy_engine_extensions_dup_installed(void) {
-  if (GnosisBrave::enabled()) return ephy_engine_extensions_dup_native_snapshot();
-  auto *catalog = json_array_new();
-  if (!runtime) return catalog;
-  for (const auto& extension : runtime->extensions.installed) {
-    auto *item = json_object_new();
-    for (const auto& [key, value] : {std::pair{"id", extension.id}, {"name", extension.name},
-         {"version", extension.version}, {"path", extension.path}, {"popup", extension.popup},
-         {"options", extension.options}}) json_object_set_string_member(item, key, value.c_str());
-    json_object_set_boolean_member(item, "enabled", extension.enabled && !extension.restart_required);
-    json_object_set_boolean_member(item, "restart_required", extension.restart_required);
-    json_object_set_boolean_member(item, "builtin", extension.builtin);
-    json_object_set_int_member(item, "manifest_version", extension.manifest);
-    json_object_set_boolean_member(item, "has_action", false);
-    for (auto *key : {"description", "author", "homepage", "icon"}) json_object_set_string_member(item, key, "");
-    g_autoptr(JsonParser) parser = json_parser_new();
-    if (json_parser_load_from_file(parser, (extension.path + "/manifest.json").c_str(), nullptr) &&
-        JSON_NODE_HOLDS_OBJECT(json_parser_get_root(parser))) {
-      auto *manifest = json_node_get_object(json_parser_get_root(parser));
-      for (auto *key : {"description", "author", "homepage_url"}) {
-        auto *node = json_object_get_member(manifest, key);
-        if (node && JSON_NODE_HOLDS_VALUE(node) && json_node_get_value_type(node) == G_TYPE_STRING) {
-          std::string value = json_node_get_string(node);
-          if (value.starts_with("__MSG_") && value.ends_with("__")) {
-            auto token = value.substr(6, value.size() - 8);
-            value.clear();
-            auto *locale = json_object_get_member(manifest, "default_locale");
-            if (locale && JSON_NODE_HOLDS_VALUE(locale) && json_node_get_value_type(locale) == G_TYPE_STRING) {
-              std::string name = json_node_get_string(locale);
-              g_autoptr(JsonParser) messages = json_parser_new();
-              if (!name.empty() && std::all_of(name.begin(), name.end(), [](char c) { return g_ascii_isalnum(c) || c == '_' || c == '-'; }) &&
-                  json_parser_load_from_file(messages, (extension.path + "/_locales/" + name + "/messages.json").c_str(), nullptr) &&
-                  JSON_NODE_HOLDS_OBJECT(json_parser_get_root(messages))) {
-                auto *message = json_object_get_member(json_node_get_object(json_parser_get_root(messages)), token.c_str());
-                auto *text = message && JSON_NODE_HOLDS_OBJECT(message) ? json_object_get_member(json_node_get_object(message), "message") : nullptr;
-                if (text && JSON_NODE_HOLDS_VALUE(text) && json_node_get_value_type(text) == G_TYPE_STRING) value = json_node_get_string(text);
-              }
-            }
-          }
-          json_object_set_string_member(item, !strcmp(key, "homepage_url") ? "homepage" : key, value.c_str());
-        }
-      }
-      for (auto *key : {"action", "browser_action", "page_action"}) {
-        auto *node = json_object_get_member(manifest, key);
-        if (node && JSON_NODE_HOLDS_OBJECT(node)) json_object_set_boolean_member(item, "has_action", true);
-      }
-      auto *icons_node = json_object_get_member(manifest, "icons");
-      if (icons_node && JSON_NODE_HOLDS_OBJECT(icons_node)) {
-        auto *icons = json_node_get_object(icons_node);
-        g_autoptr(GList) keys = json_object_get_members(icons);
-        std::string best;
-        int distance = G_MAXINT;
-        for (auto *key = keys; key; key = key->next) {
-          auto *name = static_cast<const char *>(key->data);
-          auto *node = json_object_get_member(icons, name);
-          auto size = g_ascii_strtoll(name, nullptr, 10);
-          if (!node || !JSON_NODE_HOLDS_VALUE(node) || json_node_get_value_type(node) != G_TYPE_STRING ||
-              size < 1 || size > 4096 || std::abs(size - 48) >= distance) continue;
-          std::error_code error;
-          auto base = std::filesystem::weakly_canonical(extension.path, error).string();
-          if (error) continue;
-          auto path = std::filesystem::weakly_canonical(std::filesystem::path(base) / json_node_get_string(node), error).string();
-          if (error || !path.starts_with(base + "/") || !g_file_test(path.c_str(), G_FILE_TEST_IS_REGULAR)) continue;
-          best = path; distance = std::abs(size - 48);
-        }
-        json_object_set_string_member(item, "icon", best.c_str());
-      }
-    }
-    json_array_add_object_element(catalog, item);
-  }
-  return catalog;
+  return ephy_engine_extensions_dup_native_snapshot();
 }
 gint ephy_engine_web_view_get_extension_tab_id(EphyEngineView *view) {
   g_return_val_if_fail(EPHY_IS_ENGINE_VIEW(view), -1);
@@ -963,229 +679,47 @@ gboolean ephy_engine_web_view_set_extension_popup(EphyEngineView *popup, EphyEng
   g_weak_ref_set(&view->extension_owner, owner);
   return true;
 }
-void ephy_engine_views_preferences_changed(const char *property) {
-  if (strcmp(property, "user-agent")) return;
-  for (auto *view : views) view->apply_user_agent();
+void ephy_engine_views_preferences_changed(const char *) {
+  // Brave applies no per-view user-agent, so no open view needs a refresh.
 }
 void ephy_engine_web_view_set_user_agent_override(EphyEngineView *view, const char *agent) {
-  auto *d = data(view);
-  d->has_user_agent_override = agent != nullptr;
-  d->user_agent_override = agent ? agent : "";
-  d->browser->set_user_agent_override(agent);
-  d->apply_user_agent();
+  g_return_if_fail(EPHY_IS_ENGINE_VIEW(view));
+  // Brave does not apply a per-tab user-agent override; the Browser keeps the API shape only.
+  data(view)->browser->set_user_agent_override(agent);
 }
-NO_STACK_PROTECTOR NOINLINE int ephy_engine_execute_process(int argc, char** argv) {
+int ephy_engine_execute_process(int, char**) {
   if (!prevent_memory_core_dumps()) {
-    g_printerr("Cannot disable Chromium memory core dumps; refusing to start.\n");
+    g_printerr("Cannot disable engine core dumps; refusing to start.\n");
     return 1;
   }
-  if (GnosisBrave::enabled()) {
-    if (!GnosisBrave::composited()) g_setenv("GDK_BACKEND", "x11", true);
-    return -1;
-  }
-  engine = new Engine;
-  const int child = CefExecuteProcess(CefMainArgs(argc, argv), engine, nullptr);
-  // Chromium resets child canaries on fork; do not unwind older embedder frames.
-  if (child >= 0) std::exit(child);
-  return child;
+  if (!GnosisBrave::composited()) g_setenv("GDK_BACKEND", "x11", true);
+  return -1;
 }
 gboolean ephy_engine_initialize(int argc, char** argv, const char* profile, gboolean self_test) {
+  (void) argc; (void) argv;
   try { runtime = new Application(profile); }
   catch (const std::exception& error) { g_printerr("Extensions: %s\n", error.what()); return false; }
   runtime->gtk_app = g_application_get_default();
   runtime->render_test = self_test;
-  if (GnosisBrave::enabled()) {
-    GnosisBrave::initialize(profile);
-    ephy_engine_extensions_initialize_brave(&runtime->extensions);
-    GnosisBrave::initialize_extensions([] {
-      g_signal_emit_by_name(ephy_engine_session_get_default(), "extensions-changed");
-    });
-    return true;
-  }
-  engine->extension_paths = runtime->extensions.load_paths();
-  for (const auto& ext : runtime->extensions.installed) if (ext.enabled) {
-    runtime->extension_host->extension_ids.insert(ext.id);
-    runtime->extension_host->permissions[ext.id] = ext.permissions;
-    runtime->extension_host->extension_paths[ext.id] = ext.path;
-  }
-  runtime->extension_host->tab_bridge_id = Extensions::id_for_path(GNOSIS_BRIDGE_DIR);
-  runtime->extension_host->tabs = [](CefRefPtr<CefBrowser> source) {
-    std::vector<ExtensionTab> tabs;
-    GtkRoot *current = nullptr;
-    for (auto *view : views) if (source && view->browser->cef_browser() && view->browser->cef_browser()->IsSame(source)) {
-      if (view->browser->is_extension_popup) {
-        g_autoptr(EphyEngineView) owner = EPHY_ENGINE_VIEW(g_weak_ref_get(&view->extension_owner));
-        if (!owner || data(owner)->disposed || data(owner)->host.private_mode) return tabs;
-        current = gtk_widget_get_root(GTK_WIDGET(owner));
-        if (!current) return tabs;
-      } else current = gtk_widget_get_root(GTK_WIDGET(view->self));
-      break;
-    }
-    // Background pages use the focused normal window; popup requests retain their owner's window.
-    if (!current) for (auto *view : views) {
-      if (view->disposed || view->host.private_mode || view->browser->is_extension_popup) continue;
-      auto *root = gtk_widget_get_root(GTK_WIDGET(view->self));
-      if (root && GTK_IS_WINDOW(root) && gtk_window_is_active(GTK_WINDOW(root))) { current = root; break; }
-    }
-    std::map<GtkRoot *, int> indices;
-    static int next_window = 0;
-    for (auto* view : views) {
-      auto b = view->browser;
-      auto *widget = GTK_WIDGET(view->self);
-      auto *root = gtk_widget_get_root(widget);
-      if (view->disposed || view->host.private_mode || b->is_extension_popup || !root ||
-          !b->cef_browser() || b->native_tab_id < 0) continue;
-      if (!current) current = root;
-      int window = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(root), "gnosis-extension-window-id"));
-      if (!window) { window = ++next_window; g_object_set_data(G_OBJECT(root), "gnosis-extension-window-id", GINT_TO_POINTER(window)); }
-      bool active = gtk_widget_get_mapped(widget);
-      for (auto *parent = gtk_widget_get_parent(widget); parent; parent = gtk_widget_get_parent(parent)) {
-        if (!ADW_IS_TAB_VIEW(parent)) continue;
-        auto *page = adw_tab_view_get_selected_page(ADW_TAB_VIEW(parent));
-        active = page && (widget == adw_tab_page_get_child(page) || gtk_widget_is_ancestor(widget, adw_tab_page_get_child(page)));
-        break;
-      }
-      auto info = CefDictionaryValue::Create();
-      info->SetInt("id", b->native_tab_id); info->SetInt("index", indices[root]++);
-      info->SetInt("windowId", window); info->SetBool("currentWindow", root == current);
-      info->SetString("url", b->url); info->SetString("title", b->name);
-      info->SetString("status", b->loading ? "loading" : "complete");
-      info->SetBool("active", active); info->SetBool("incognito", false);
-      tabs.push_back({b->native_tab_id, b->cef_browser(), info});
-    }
-    return tabs;
-  };
-  runtime->extension_host->create = [](CefRefPtr<CefBrowser> source, const std::string& extension,
-                                      const std::string& url, bool active, ExtensionHost::Created done) {
-    if (!Policy::navigable(url) || (url.starts_with("chrome-extension://") &&
-        !url.starts_with("chrome-extension://" + extension + "/"))) {
-      done(nullptr, "The extension cannot open this URL"); return;
-    }
-    if (!source) {
-      auto tabs = runtime->extension_host->tabs(nullptr);
-      auto found = std::find_if(tabs.begin(), tabs.end(), [](const auto& tab) {
-        return tab.info->GetBool("currentWindow") && tab.info->GetBool("active");
-      });
-      if (found != tabs.end()) source = found->browser;
-    }
-    if (!source) { done(nullptr, "The owning browser tab is unavailable"); return; }
-    CefRefPtr<Browser> created;
-    for (auto *view : views) if (view->browser->cef_browser() && view->browser->cef_browser()->IsSame(source) && !view->disposed && !view->host.private_mode) {
-      created = view->host.open(url, active);
-      break;
-    }
-    if (!created) { done(nullptr, "The owning browser tab is unavailable"); return; }
-    struct Creating {
-      CefRefPtr<Browser> browser;
-      CefRefPtr<ExtensionHost> host;
-      ExtensionHost::Created done;
-      gint64 deadline;
-    };
-    g_timeout_add_full(G_PRIORITY_DEFAULT, 20, +[](gpointer pointer) -> gboolean {
-      auto *pending = static_cast<Creating *>(pointer);
-      if (pending->browser->closing || !runtime || g_get_monotonic_time() > pending->deadline) {
-        pending->done(nullptr, "The new browser tab was closed or did not become ready");
-        return G_SOURCE_REMOVE;
-      }
-      for (const auto& tab : pending->host->tabs(pending->browser->cef_browser())) {
-        if (!pending->browser->cef_browser() || !tab.browser->IsSame(pending->browser->cef_browser())) continue;
-        pending->done(tab.info->Copy(false), "");
-        return G_SOURCE_REMOVE;
-      }
-      return G_SOURCE_CONTINUE;
-    }, new Creating{created, runtime->extension_host, std::move(done), g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND},
-    +[](gpointer pointer) { delete static_cast<Creating *>(pointer); });
-  };
-  runtime->extension_host->update = [](int id, const std::string& url, bool activate) {
-    for (auto* view : views) if (view->browser->native_tab_id == id && !view->host.private_mode && !view->browser->is_extension_popup) {
-      if (!url.empty()) ephy_engine_web_view_load_uri(view->self, url.c_str());
-      if (activate) {
-        auto* widget = GTK_WIDGET(view->self);
-        for (auto* parent = gtk_widget_get_parent(widget); parent; parent = gtk_widget_get_parent(parent)) {
-          if (!ADW_IS_TAB_VIEW(parent)) continue;
-          for (int i=0;i<adw_tab_view_get_n_pages(ADW_TAB_VIEW(parent));i++) {
-            auto* page = adw_tab_view_get_nth_page(ADW_TAB_VIEW(parent), i);
-            if (gtk_widget_is_ancestor(widget, adw_tab_page_get_child(page))) adw_tab_view_set_selected_page(ADW_TAB_VIEW(parent), page);
-          }
-          break;
-        }
-      }
-      break;
-    }
-  };
-  CefSettings settings;
-  settings.external_message_pump = true; settings.windowless_rendering_enabled = true;
-  settings.no_sandbox = self_test;
-  engine->diagnostic = self_test;
-  settings.persist_session_cookies = true;
-  std::string path = std::string(profile) + "/chromium";
-  g_mkdir_with_parents(path.c_str(), 0700);
-  CefString(&settings.root_cache_path) = path;
-  CefString(&settings.cache_path) = path + "/profile";
-  CefString(&settings.resources_dir_path) = CEF_RESOURCE_DIR;
-  CefString(&settings.locales_dir_path) = std::string(CEF_RESOURCE_DIR) + "/locales";
-  CefString(&settings.log_file) = std::string(profile) + "/chromium.log";
-  settings.log_severity = LOGSEVERITY_WARNING;
-  // Chromium 150's GTK4 DPI fallback calls the removed GTK3 GdkScreen API.
-  // GTK scales logical 96-DPI fonts separately for each monitor.
-  auto *gtk_settings = gtk_settings_get_default();
-  int dpi = -1;
-  g_object_get(gtk_settings, "gtk-xft-dpi", &dpi, nullptr);
-  if (dpi <= 0) g_object_set(gtk_settings, "gtk-xft-dpi", 96 * 1024, nullptr);
-  if (!CefInitialize(CefMainArgs(argc, argv), settings, engine, nullptr)) return false;
-  pump = g_timeout_add(8, +[](gpointer) -> gboolean { CefDoMessageLoopWork(); return G_SOURCE_CONTINUE; }, nullptr);
-  auto *catalog = ephy_engine_extensions_dup_installed();
-  ephy_engine_extensions_initialize(catalog, CefRequestContext::GetGlobalContext(), [](JsonArray *snapshot) {
-    if (!runtime) return;
-    for (guint i = 0; i < json_array_get_length(snapshot); ++i) {
-      auto *item = json_array_get_object_element(snapshot, i);
-      runtime->extension_host->set_enabled(json_object_get_string_member(item, "id"),
-        json_object_get_boolean_member_with_default(item, "available", false) &&
-        json_object_get_boolean_member_with_default(item, "enabled", false));
-    }
-  }, &runtime->extensions);
-  json_array_unref(catalog);
+  GnosisBrave::initialize(profile);
+  ephy_engine_extensions_initialize_brave(&runtime->extensions);
+  GnosisBrave::initialize_extensions([] {
+    g_signal_emit_by_name(ephy_engine_session_get_default(), "extensions-changed");
+  });
   return true;
 }
 void ephy_engine_set_automation_mode(gboolean enabled) { GnosisBrave::set_automation_mode(enabled); }
 gboolean ephy_engine_prepare_shutdown() {
   if (!runtime) return true;
-  if (GnosisBrave::enabled()) {
-    for (auto* view : views) view->browser->shutdown();
-    ephy_engine_extensions_close();
-    GnosisBrave::shutdown();
-    return true;
-  }
-  ephy_engine_downloads_shutdown();
+  for (auto* view : views) view->browser->shutdown();
   ephy_engine_extensions_close();
-  std::vector<std::pair<CefRefPtr<Protocol>, CefRefPtr<Browser>>> closing;
-  for (auto *view : views) closing.emplace_back(view->protocol, view->browser);
-  for (auto& [protocol, browser] : closing) { protocol->stop(); browser->shutdown(); }
-  auto deadline = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
-  do {
-    CefDoMessageLoopWork();
-    while (g_main_context_pending(nullptr)) g_main_context_iteration(nullptr, false);
-    if (!Browser::active_count && ephy_engine_extensions_is_closed()) return true;
-    g_usleep(1000);
-  } while (g_get_monotonic_time() < deadline);
-  return false;
+  GnosisBrave::shutdown();
+  return true;
 }
 void ephy_engine_shutdown() {
-  if (GnosisBrave::enabled()) {
-    ephy_engine_prepare_shutdown();
-    delete runtime; runtime = nullptr;
-    ephy_engine_clear_scheme_handlers();
-    return;
-  }
-  if (!ephy_engine_prepare_shutdown()) {
-    g_printerr("Chromium did not close its browsers; exiting without a core dump.\n");
-    std::_Exit(1);
-  }
-  if (pump) { g_source_remove(pump); pump = 0; }
-  ephy_engine_extensions_shutdown();
-  if (runtime) { runtime->extension_host->stop(); delete runtime; runtime = nullptr; ephy_engine_sessions_shutdown(); CefShutdown(); }
+  ephy_engine_prepare_shutdown();
+  delete runtime; runtime = nullptr;
   ephy_engine_clear_scheme_handlers();
-  engine = nullptr;
 }
 
 EphyEngineHistoryItem* ephy_engine_back_forward_list_get_current_item(EphyEngineHistory* h) {
@@ -1273,8 +807,6 @@ void ephy_engine_web_view_cancel_close(EphyEngineView* view) {
 void ephy_engine_web_view_load_uri(EphyEngineView* v, const gchar* uri) {
   auto *view = data(v);
   view->cancel_external_uri();
-  view->stop_extension_context_probe();
-  ++view->extension_context_generation;
   view->browser->navigate(uri ? uri : "about:blank");
 }
 void ephy_engine_web_view_register_page_message_handler(EphyEngineView* view, const char* name) {
@@ -1295,10 +827,9 @@ gboolean ephy_engine_web_view_has_native_uri(EphyEngineView* view, const char* u
 }
 gboolean ephy_engine_web_view_is_current_page(EphyEngineView* view, const char* uri) {
   if (!ephy_engine_web_view_has_native_uri(view, uri)) return false;
-  if (auto page = data(view)->browser->brave_page()) return page->is_internal_page(uri);
-  auto browser = data(view)->browser->cef_browser();
-  auto frame = browser ? browser->GetMainFrame() : nullptr;
-  return frame && frame->IsValid() && frame->GetURL().ToString() == uri;
+  // Without a Brave page no document can be confirmed as current.
+  auto page = data(view)->browser->brave_page();
+  return page && page->is_internal_page(uri);
 }
 gboolean ephy_engine_web_view_send_page_message(EphyEngineView* view, const char* expected_uri,
                                                 const char* name, JsonNode* message) {
@@ -1308,8 +839,8 @@ gboolean ephy_engine_web_view_send_page_message(EphyEngineView* view, const char
   const std::string uri = expected_uri;
   if (!uri.starts_with("ephy-about:") && !d->alternate_uris.contains(uri)) return false;
   g_autofree char *json = json_to_string(message, false);
-  if (auto page = d->browser->brave_page()) return json && page->send_page_message(uri, name, json);
-  return json && PageMessages::send(*d->browser, uri, name, json);
+  auto page = d->browser->brave_page();
+  return page && json && page->send_page_message(uri, name, json);
 }
 void ephy_engine_web_view_load_alternate_html(EphyEngineView* v, const gchar* content, const gchar* content_uri, const gchar*) {
   // CDP frameNavigated splits URL fragments into a separate field. Keep the
@@ -1345,10 +876,12 @@ void ephy_engine_web_view_load_alternate_html(EphyEngineView* v, const gchar* co
       }, pending);
   }
 }
-void ephy_engine_web_view_stop_loading(EphyEngineView* v) { if (auto page = data(v)->browser->brave_page()) { page->stop(); return; } if (auto b=data(v)->browser->cef_browser()) b->StopLoad(); }
+void ephy_engine_web_view_stop_loading(EphyEngineView* v) { if (auto page = data(v)->browser->brave_page()) page->stop(); }
 gboolean ephy_engine_web_view_is_loading(EphyEngineView* v) { return data(v)->loading; }
-gboolean ephy_engine_web_view_is_playing_audio(EphyEngineView* v) { auto b=data(v)->browser->cef_browser(); return b && b->GetHost()->IsAudioMuted()==false && false; }
-void ephy_engine_web_view_set_is_muted(EphyEngineView* v, gboolean value) { data(v)->muted=value; if(auto b=data(v)->browser->cef_browser()) b->GetHost()->SetAudioMuted(value); g_object_notify(G_OBJECT(v), "is-muted"); }
+// Brave exposes no audio-activity state, so no tab reports playing audio.
+gboolean ephy_engine_web_view_is_playing_audio(EphyEngineView*) { return FALSE; }
+// Brave exposes no per-tab mute control; the flag is kept for the GObject property only.
+void ephy_engine_web_view_set_is_muted(EphyEngineView* v, gboolean value) { data(v)->muted = value; g_object_notify(G_OBJECT(v), "is-muted"); }
 gboolean ephy_engine_web_view_get_is_muted(EphyEngineView* v) { return data(v)->muted; }
 guint64 ephy_engine_web_view_get_page_id(EphyEngineView* v) { return reinterpret_cast<guintptr>(v); }
 const gchar* ephy_engine_web_view_get_title(EphyEngineView* v) { return data(v)->title.c_str(); }
@@ -1358,10 +891,10 @@ void ephy_engine_web_view_reload(EphyEngineView* v) {
   else d->browser->reload();
 }
 void ephy_engine_web_view_reload_bypass_cache(EphyEngineView* v) {
-  if (auto page = data(v)->browser->brave_page()) { page->reload(true); return; }
-  if (data(v)->alternate_uris.contains(data(v)->browser->url)) ephy_engine_web_view_reload(v);
-  else if(auto b=data(v)->browser->cef_browser()) b->ReloadIgnoreCache();
-  else data(v)->browser->reload();
+  auto *d = data(v);
+  if (auto page = d->browser->brave_page()) { page->reload(true); return; }
+  if (d->alternate_uris.contains(d->browser->url)) ephy_engine_web_view_reload(v);
+  else d->browser->reload();
 }
 gdouble ephy_engine_web_view_get_estimated_load_progress(EphyEngineView* v) { return data(v)->progress; }
 void ephy_engine_web_view_go_back(EphyEngineView* v) { data(v)->browser->back(); }
@@ -1371,15 +904,16 @@ gboolean ephy_engine_web_view_can_go_forward(EphyEngineView* v) { return data(v)
 EphyEngineHistory* ephy_engine_web_view_get_back_forward_list(EphyEngineView* v) { return data(v)->history; }
 void ephy_engine_web_view_go_to_back_forward_list_item(EphyEngineView* v, EphyEngineHistoryItem* item) {
   if (item->alternate || item->id < 0) { ephy_engine_web_view_load_uri(v, item->uri); return; }
-  auto args=CefDictionaryValue::Create(); args->SetInt("entryId", item->id);
-  data(v)->protocol->send("Page.navigateToHistoryEntry", args);
+  auto args = new_object();
+  json_object_set_int_member(args.get(), "entryId", item->id);
+  data(v)->protocol->send("Page.navigateToHistoryEntry", args.get());
 }
 const gchar* ephy_engine_web_view_get_uri(EphyEngineView* v) { return data(v)->uri.empty() ? nullptr : data(v)->uri.c_str(); }
 GdkTexture* ephy_engine_web_view_get_favicon(EphyEngineView* v) { return data(v)->favicon; }
 const gchar* ephy_engine_web_view_get_custom_charset(EphyEngineView* v) { return data(v)->charset.empty()?nullptr:data(v)->charset.c_str(); }
 void ephy_engine_web_view_set_custom_charset(EphyEngineView* v, const gchar* charset) {
   auto* d=data(v); d->charset=charset?charset:"";
-  g_warning("Chromium does not expose a per-tab encoding override");
+  g_warning("The Brave engine does not expose a per-tab encoding override");
 }
 const EphyEnginePopupProperties* ephy_engine_web_view_get_popup_properties(EphyEngineView* v) { return &data(v)->popup_properties; }
 namespace { std::string native_user_css, native_user_js; }
@@ -1403,22 +937,11 @@ void ephy_engine_web_view_set_zoom_level(EphyEngineView* v, gdouble zoom) {
   g_return_if_fail(std::isfinite(zoom));
   auto* d=data(v); d->zoom=std::clamp(zoom,.1,10.);
   if(auto page=d->browser->brave_page()) page->set_zoom(d->zoom);
-  if(auto b=d->browser->cef_browser()) b->GetHost()->SetZoomLevel(std::log(d->zoom)/std::log(1.2));
   g_object_notify(G_OBJECT(v),"zoom-level");
 }
 gdouble ephy_engine_web_view_get_zoom_level(EphyEngineView* v) { return data(v)->zoom; }
 void ephy_engine_web_view_execute_editing_command(EphyEngineView* v, const gchar* command) {
-  auto* d=data(v);
-  if (auto page = d->browser->brave_page()) { page->edit(command); return; }
-  auto b=d->browser->cef_browser(); if(!b) return;
-  auto frame=b->GetFocusedFrame(); if(!frame)frame=b->GetMainFrame();
-  if(!g_ascii_strcasecmp(command,"Copy"))Clipboard::copy(*d->browser,false);
-  else if(!g_ascii_strcasecmp(command,"Cut"))Clipboard::copy(*d->browser,true);
-  else if(!g_ascii_strcasecmp(command,"Paste"))Clipboard::paste(*d->browser,false);
-  else if(!g_ascii_strcasecmp(command,"PasteAsPlainText"))Clipboard::paste(*d->browser,true);
-  else if(!g_ascii_strcasecmp(command,"SelectAll"))frame->SelectAll();
-  else if(!g_ascii_strcasecmp(command,"Undo"))frame->Undo();
-  else if(!g_ascii_strcasecmp(command,"Redo"))frame->Redo();
+  if (auto page = data(v)->browser->brave_page()) page->edit(command ? command : "");
 }
 EphyEngineFind* ephy_engine_web_view_get_find_controller(EphyEngineView* v) { return data(v)->find; }
 namespace {
@@ -1462,44 +985,43 @@ void native_find(EphyEngineFind* find, bool forward, bool count_only, bool updat
     });
 }
 }
+// Without a Brave page there is no document to search; these calls then do nothing.
 void ephy_engine_find_controller_search(EphyEngineFind* f,const gchar* text,guint32 options,guint limit) {
   g_free(f->text); f->text=g_strdup(text); f->options=options;
   ++f->generation;
-  if(f->view->browser->brave_page()) { native_find(f, !(options&WEBKIT_FIND_OPTIONS_BACKWARDS), false, true, limit); return; }
-  if(auto b=f->view->browser->cef_browser())b->GetHost()->Find(text,!(options&WEBKIT_FIND_OPTIONS_BACKWARDS),!(options&WEBKIT_FIND_OPTIONS_CASE_INSENSITIVE),false);
+  if(f->view->browser->brave_page()) native_find(f, !(options&WEBKIT_FIND_OPTIONS_BACKWARDS), false, true, limit);
 }
 void ephy_engine_find_controller_search_finish(EphyEngineFind* f) {
   ++f->generation;
-  if(auto page=f->view->browser->brave_page()) { page->stop_find(); return; }
-  if(auto b=f->view->browser->cef_browser())b->GetHost()->StopFinding(true);
+  if(auto page=f->view->browser->brave_page()) page->stop_find();
 }
 void ephy_engine_find_controller_search_next(EphyEngineFind* f) {
   ++f->generation;
-  if(f->view->browser->brave_page()) { native_find(f, true, false, false, G_MAXUINT); return; }
-  if(auto b=f->view->browser->cef_browser())b->GetHost()->Find(f->text?f->text:"",true,!(f->options&WEBKIT_FIND_OPTIONS_CASE_INSENSITIVE),true);
+  if(f->view->browser->brave_page()) native_find(f, true, false, false, G_MAXUINT);
 }
 void ephy_engine_find_controller_search_previous(EphyEngineFind* f) {
   ++f->generation;
-  if(f->view->browser->brave_page()) { native_find(f, false, false, false, G_MAXUINT); return; }
-  if(auto b=f->view->browser->cef_browser())b->GetHost()->Find(f->text?f->text:"",false,!(f->options&WEBKIT_FIND_OPTIONS_CASE_INSENSITIVE),true);
+  if(f->view->browser->brave_page()) native_find(f, false, false, false, G_MAXUINT);
 }
 void ephy_engine_find_controller_count_matches(EphyEngineFind* f,const gchar* text,guint32 options,guint limit) {
-  if(!f->view->browser->brave_page()) { ephy_engine_find_controller_search(f,text,options,limit); return; }
   g_free(f->text); f->text=g_strdup(text); f->options=options; ++f->generation;
+  if(!f->view->browser->brave_page()) return;
   native_find(f, !(options&WEBKIT_FIND_OPTIONS_BACKWARDS), true, false, limit);
 }
-gboolean ephy_engine_find_controller_uses_native_results(EphyEngineFind* f) { return GnosisBrave::enabled() || bool(f->view->browser->brave_page()); }
-gboolean ephy_engine_find_controller_supports_word_starts(EphyEngineFind* f) { return !ephy_engine_find_controller_uses_native_results(f); }
+// The Brave engine always reports find results natively; word-start matching is not offered.
+gboolean ephy_engine_find_controller_uses_native_results(EphyEngineFind*) { return TRUE; }
+gboolean ephy_engine_find_controller_supports_word_starts(EphyEngineFind*) { return FALSE; }
 guint32 ephy_engine_find_controller_get_options(EphyEngineFind* f) { return f->options; }
 gboolean ephy_engine_web_inspector_is_open(EphyEngineInspector* i) {
-  if (auto page = i->view->browser->brave_page()) return page->devtools_open();
-  auto browser = i->view->browser->cef_browser(); return browser && browser->GetHost()->HasDevTools();
+  auto page = i->view->browser->brave_page();
+  return page && page->devtools_open();
 }
 void ephy_engine_web_inspector_show(EphyEngineInspector* i) {
-  if (auto page = i->view->browser->brave_page()) { page->show_devtools(); return; }
-  if(auto b=i->view->browser->cef_browser()) { CefWindowInfo info; CefBrowserSettings settings; b->GetHost()->ShowDevTools(info,nullptr,settings,CefPoint()); }
+  if (auto page = i->view->browser->brave_page()) page->show_devtools();
 }
-void ephy_engine_web_inspector_close(EphyEngineInspector* i) { if (auto page = i->view->browser->brave_page()) { page->close_devtools(); return; } if(auto b=i->view->browser->cef_browser())b->GetHost()->CloseDevTools(); }
+void ephy_engine_web_inspector_close(EphyEngineInspector* i) {
+  if (auto page = i->view->browser->brave_page()) page->close_devtools();
+}
 namespace {
 class ScriptEvaluation final : public std::enable_shared_from_this<ScriptEvaluation> {
 public:
@@ -1534,7 +1056,7 @@ public:
     }
     if (!ready()) return;
     protocol_->evaluations[this] = self;
-    pending_ = protocol_->send("Runtime.enable", nullptr, [self](auto, const auto& error) {
+    pending_ = protocol_->send("Runtime.enable", nullptr, [self](JsonObject*, const std::string& error) {
       if (self->ready(error)) self->get_frame();
     });
   }
@@ -1544,7 +1066,7 @@ public:
 private:
   GTask *task_;
   ViewData *view_;
-  CefRefPtr<Protocol> protocol_;
+  std::shared_ptr<Protocol> protocol_;
   std::string script_, world_, context_;
   guint64 epoch_;
   gulong cancel_handler_ = 0;
@@ -1577,75 +1099,69 @@ private:
   }
   void get_frame() {
     auto self = shared_from_this();
-    pending_ = protocol_->send("Page.getFrameTree", nullptr, [self](auto reply, const auto& error) {
+    pending_ = protocol_->send("Page.getFrameTree", nullptr, [self](JsonObject* reply, const std::string& error) {
       if (!self->ready(error)) return;
-      auto tree = reply ? reply->GetDictionary("frameTree") : nullptr;
-      auto frame = tree ? tree->GetDictionary("frame") : nullptr;
-      auto id = frame ? frame->GetString("id").ToString() : "";
-      if (id.empty()) { self->fail(G_IO_ERROR_FAILED, "Chromium did not provide the document frame"); return; }
+      auto* tree = object_member(reply, "frameTree");
+      auto* frame = object_member(tree, "frame");
+      auto id = string_member(frame, "id");
+      if (id.empty()) { self->fail(G_IO_ERROR_FAILED, "The page did not provide the document frame"); return; }
       self->protocol_->main_frame = id;
       if (self->world_.empty()) {
-        for (const auto& [number, context] : self->protocol_->contexts) {
-          if (context.main && context.frame == id) { self->evaluate(context.unique); return; }
+        for (const auto& entry : self->protocol_->contexts) {
+          if (entry.second.main && entry.second.frame == id) { self->evaluate(entry.second.unique); return; }
         }
         self->fail(G_IO_ERROR_FAILED, "The document execution context is unavailable");
       } else self->create_world(id);
     });
   }
   void create_world(const std::string& frame) {
-    auto args = CefDictionaryValue::Create();
-    args->SetString("frameId", frame);
-    args->SetString("worldName", "Gnosis page " + world_);
-    args->SetBool("grantUniveralAccess", false);
+    auto args = new_object();
+    json_object_set_string_member(args.get(), "frameId", frame.c_str());
+    json_object_set_string_member(args.get(), "worldName", ("Gnosis page " + world_).c_str());
+    json_object_set_boolean_member(args.get(), "grantUniveralAccess", false);
     auto self = shared_from_this();
-    pending_ = protocol_->send("Page.createIsolatedWorld", args, [self](auto reply, const auto& error) {
+    pending_ = protocol_->send("Page.createIsolatedWorld", args.get(), [self](JsonObject* reply, const std::string& error) {
       if (!self->ready(error)) return;
-      auto it = reply ? self->protocol_->contexts.find(reply->GetInt("executionContextId")) : self->protocol_->contexts.end();
-      if (it == self->protocol_->contexts.end()) { self->fail(G_IO_ERROR_FAILED, "The isolated execution context is unavailable"); return; }
+      auto& contexts = self->protocol_->contexts;
+      auto it = reply ? contexts.find(int_member(reply, "executionContextId")) : contexts.end();
+      if (it == contexts.end()) { self->fail(G_IO_ERROR_FAILED, "The isolated execution context is unavailable"); return; }
       self->evaluate(it->second.unique);
     });
   }
   void evaluate(const std::string& context) {
-    if (context.empty()) { fail(G_IO_ERROR_FAILED, "Chromium did not provide a unique execution context"); return; }
+    if (context.empty()) { fail(G_IO_ERROR_FAILED, "The page did not provide a unique execution context"); return; }
     context_ = context;
-    auto args = CefDictionaryValue::Create();
-    args->SetString("expression", script_);
+    auto args = new_object();
+    json_object_set_string_member(args.get(), "expression", script_.c_str());
     // Numeric context IDs can be reused after navigation to another process.
-    args->SetString("uniqueContextId", context);
-    args->SetBool("returnByValue", true);
-    args->SetBool("awaitPromise", true);
+    json_object_set_string_member(args.get(), "uniqueContextId", context.c_str());
+    json_object_set_boolean_member(args.get(), "returnByValue", true);
+    json_object_set_boolean_member(args.get(), "awaitPromise", true);
     auto self = shared_from_this();
-    pending_ = protocol_->send("Runtime.evaluate", args, [self](auto reply, const auto& error) {
+    pending_ = protocol_->send("Runtime.evaluate", args.get(), [self](JsonObject* reply, const std::string& error) {
       if (!self->ready(error)) return;
-      if (!reply || reply->HasKey("exceptionDetails")) {
+      if (!reply || json_object_has_member(reply, "exceptionDetails")) {
         self->fail(G_IO_ERROR_FAILED, "JavaScript evaluation failed"); return;
       }
-      auto remote = reply->GetDictionary("result");
-      if (!remote || !remote->HasKey("type")) {
-        self->fail(G_IO_ERROR_INVALID_DATA, "Chromium did not return a script result"); return;
+      auto* remote = object_member(reply, "result");
+      if (!remote || !json_object_has_member(remote, "type")) {
+        self->fail(G_IO_ERROR_INVALID_DATA, "The page did not return a script result"); return;
       }
-      if (remote->HasKey("objectId")) {
-        auto release = CefDictionaryValue::Create();
-        release->SetString("objectId", remote->GetString("objectId"));
-        self->protocol_->send("Runtime.releaseObject", release);
-        remote->Remove("objectId");
+      auto value = clone_object(remote);
+      if (!value) { self->fail(G_IO_ERROR_INVALID_DATA, "The script result could not be read"); return; }
+      if (json_object_has_member(value.get(), "objectId")) {
+        auto release = new_object();
+        json_object_set_string_member(release.get(), "objectId", string_member(value.get(), "objectId").c_str());
+        self->protocol_->send("Runtime.releaseObject", release.get());
+        json_object_remove_member(value.get(), "objectId");
       }
-      auto serialized = CefValue::Create(); serialized->SetDictionary(remote);
-      auto json = CefWriteJSON(serialized, JSON_WRITER_DEFAULT).ToString();
-      g_autoptr(JsonParser) parser = json_parser_new();
-      GError *parse_error = nullptr;
-      if (!json_parser_load_from_data(parser, json.c_str(), json.size(), &parse_error)) {
-        self->fail(G_IO_ERROR_INVALID_DATA, parse_error->message);
-        g_error_free(parse_error); return;
-      }
-      auto *value = json_object_ref(json_node_get_object(json_parser_get_root(parser)));
       self->finish();
-      g_task_return_pointer(self->task_, value, reinterpret_cast<GDestroyNotify>(json_object_unref));
+      g_task_return_pointer(self->task_, value.release(), reinterpret_cast<GDestroyNotify>(json_object_unref));
     });
   }
 };
 void Protocol::notify_evaluations() {
-  // Chromium may destroy a document without replying to its awaited scripts.
+  // The page may destroy a document without replying to its awaited scripts.
   const auto watching = evaluations;
   for (const auto& [evaluation, weak] : watching)
     if (auto call = weak.lock()) call->context_changed();
@@ -1667,34 +1183,134 @@ EphyEngineInspector* ephy_engine_web_view_get_inspector(EphyEngineView* v) { ret
 const gchar* ephy_engine_web_resource_get_uri(EphyEngineResource* r) { return r->uri; }
 EphyEngineResponse* ephy_engine_web_resource_get_response(EphyEngineResource* r) { return r->response; }
 namespace {
-class Source final : public CefStringVisitor {
-public:
-  explicit Source(GTask* t):task(t){}
-  ~Source() override {
-    if (task) {
-      g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_CLOSED, "The document was closed while reading its source");
-      g_object_unref(task);
+constexpr gsize kMaxResourceBytes = 64u * 1024u * 1024u;
+// Largest base64 text that can decode to kMaxResourceBytes.
+constexpr gsize kMaxResourceBase64 = ((kMaxResourceBytes + 2) / 3) * 4;
+// One document-source read. It keeps the document epoch and main frame it started with,
+// so any navigation before the reply fails the read instead of returning another page.
+struct ResourceCall {
+  GTask* task = nullptr;
+  std::shared_ptr<Protocol> protocol;
+  guint64 epoch = 0;
+  std::string frame, url;
+  gulong cancel_handler = 0;
+  int pending = 0;
+  bool complete = false;
+  ~ResourceCall() { g_object_unref(task); }
+  EphyEngineResource* resource() const { return reinterpret_cast<EphyEngineResource*>(g_task_get_source_object(task)); }
+  void release() {
+    if (cancel_handler) { g_cancellable_disconnect(g_task_get_cancellable(task), cancel_handler); cancel_handler = 0; }
+  }
+  void fail(GIOErrorEnum code, const char* message) {
+    if (complete) return;
+    complete = true;
+    release();
+    g_task_return_new_error(task, G_IO_ERROR, code, "%s", message);
+  }
+  void succeed(GBytes* bytes) {
+    if (complete) { g_bytes_unref(bytes); return; }
+    complete = true;
+    release();
+    g_task_return_pointer(task, bytes, +[](gpointer p) { g_bytes_unref(static_cast<GBytes*>(p)); });
+  }
+  // False once the task is complete or the reply must not be used.
+  bool valid(const std::string& error) {
+    if (complete) return false;
+    auto* cancel = g_task_get_cancellable(task);
+    if (cancel && g_cancellable_is_cancelled(cancel)) { fail(G_IO_ERROR_CANCELLED, "Operation was cancelled"); return false; }
+    if (!error.empty()) { fail(G_IO_ERROR_FAILED, error.c_str()); return false; }
+    g_autoptr(EphyEngineView) view = EPHY_ENGINE_VIEW(g_weak_ref_get(&resource()->view));
+    if (!view || data(view)->disposed || data(view)->detached || data(view)->resource != resource()) {
+      fail(G_IO_ERROR_CLOSED, "The resource's document is no longer active");
+      return false;
     }
+    if (protocol->document_epoch != epoch || protocol->main_frame != frame) {
+      fail(G_IO_ERROR_CANCELLED, "The document changed while reading its source");
+      return false;
+    }
+    return true;
   }
-  void Visit(const CefString& string) override {
-    auto text=string.ToString(); auto* bytes=g_bytes_new(text.data(),text.size());
-    g_task_return_pointer(task,bytes,reinterpret_cast<GDestroyNotify>(g_bytes_unref));g_object_unref(task);task=nullptr;
-  }
-private:
-  GTask* task;
-  IMPLEMENT_REFCOUNTING(Source);
 };
+void resource_request_content(const std::shared_ptr<ResourceCall>& call) {
+  auto args = new_object();
+  json_object_set_string_member(args.get(), "frameId", call->frame.c_str());
+  json_object_set_string_member(args.get(), "url", call->url.c_str());
+  auto id = call->protocol->send("Page.getResourceContent", args.get(), [call](JsonObject* reply, const std::string& error) {
+    if (!call->valid(error)) return;
+    auto* content = reply && json_object_has_member(reply, "content") ? json_object_get_member(reply, "content") : nullptr;
+    if (!content || !JSON_NODE_HOLDS_VALUE(content) || json_node_get_value_type(content) != G_TYPE_STRING)
+      return call->fail(G_IO_ERROR_FAILED, "The page returned malformed document source");
+    bool base64 = false;
+    if (json_object_has_member(reply, "base64Encoded")) {
+      auto* flag = json_object_get_member(reply, "base64Encoded");
+      if (!JSON_NODE_HOLDS_VALUE(flag) || json_node_get_value_type(flag) != G_TYPE_BOOLEAN)
+        return call->fail(G_IO_ERROR_FAILED, "The page returned malformed document source");
+      base64 = json_node_get_boolean(flag);
+    }
+    const char* text = json_node_get_string(content);
+    const gsize length = text ? strlen(text) : 0;
+    if (base64) {
+      if (length > kMaxResourceBase64) return call->fail(G_IO_ERROR_FAILED, "The document source is larger than 64 MiB");
+      gsize decoded_length = 0;
+      guchar* decoded = g_base64_decode(text, &decoded_length);
+      if (decoded_length > kMaxResourceBytes) {
+        g_free(decoded);
+        return call->fail(G_IO_ERROR_FAILED, "The document source is larger than 64 MiB");
+      }
+      call->succeed(g_bytes_new_take(decoded, decoded_length));
+    } else {
+      if (length > kMaxResourceBytes) return call->fail(G_IO_ERROR_FAILED, "The document source is larger than 64 MiB");
+      call->succeed(g_bytes_new(text ? text : "", length));
+    }
+  });
+  if (!call->complete) call->pending = id;
+}
+void resource_request_tree(const std::shared_ptr<ResourceCall>& call) {
+  auto id = call->protocol->send("Page.getResourceTree", nullptr, [call](JsonObject* reply, const std::string& error) {
+    if (!call->valid(error)) return;
+    auto* frame = object_member(object_member(reply, "frameTree"), "frame");
+    if (frame == nullptr || string_member(frame, "id") != call->frame)
+      return call->fail(G_IO_ERROR_FAILED, "The page did not provide the document frame");
+    call->url = string_member(frame, "url");
+    if (call->url.empty()) return call->fail(G_IO_ERROR_FAILED, "The document frame has no URL");
+    resource_request_content(call);
+  });
+  if (!call->complete) call->pending = id;
+}
 }
 void ephy_engine_web_resource_get_data(EphyEngineResource* r,GCancellable* cancel,GAsyncReadyCallback cb,gpointer user) {
   auto* task=g_task_new(r,cancel,cb,user);
+  g_task_set_source_tag(task, reinterpret_cast<gpointer>(ephy_engine_web_resource_get_data));
   if (g_task_return_error_if_cancelled(task)) { g_object_unref(task); return; }
-  auto *view = EPHY_ENGINE_VIEW(g_weak_ref_get(&r->view));
-  if (!view || data(view)->disposed || data(view)->resource != r) {
+  g_autoptr(EphyEngineView) view = EPHY_ENGINE_VIEW(g_weak_ref_get(&r->view));
+  if (!view || data(view)->disposed || data(view)->detached || data(view)->resource != r) {
     g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_CLOSED, "The resource's document is no longer active");
     g_object_unref(task);
-  } else if (auto b=data(view)->browser->cef_browser()) b->GetMainFrame()->GetSource(new Source(task));
-  else unsupported(task,"Browser is not ready");
-  g_clear_object(&view);
+    return;
+  }
+  auto protocol = data(view)->protocol;
+  if (protocol->main_frame.empty()) {
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_FAILED, "The page did not provide the document frame");
+    g_object_unref(task);
+    return;
+  }
+  auto call = std::make_shared<ResourceCall>();
+  call->task = task;
+  call->protocol = protocol;
+  call->epoch = protocol->document_epoch;
+  call->frame = protocol->main_frame;
+  if (cancel) call->cancel_handler = g_cancellable_connect(cancel, G_CALLBACK(+[](GCancellable*, gpointer p) {
+    // Cancellation may originate off the GTK thread, or during connect(); finish on the main loop.
+    g_idle_add_full(G_PRIORITY_DEFAULT, +[](gpointer p) -> gboolean {
+      if (auto call = static_cast<std::weak_ptr<ResourceCall>*>(p)->lock(); call && !call->complete) {
+        call->protocol->fail(call->pending, "Operation was cancelled");
+        call->fail(G_IO_ERROR_CANCELLED, "Operation was cancelled");
+      }
+      return G_SOURCE_REMOVE;
+    }, new std::weak_ptr<ResourceCall>(*static_cast<std::weak_ptr<ResourceCall>*>(p)),
+      +[](gpointer p) { delete static_cast<std::weak_ptr<ResourceCall>*>(p); });
+  }), new std::weak_ptr<ResourceCall>(call), +[](gpointer p) { delete static_cast<std::weak_ptr<ResourceCall>*>(p); });
+  resource_request_tree(call);
 }
 guchar* ephy_engine_web_resource_get_data_finish(EphyEngineResource*,GAsyncResult* result,gsize* length,GError** error) {
   auto* bytes=static_cast<GBytes*>(g_task_propagate_pointer(G_TASK(result),error));if(!bytes)return nullptr;
@@ -1702,29 +1318,23 @@ guchar* ephy_engine_web_resource_get_data_finish(EphyEngineResource*,GAsyncResul
 }
 void ephy_engine_web_view_save_to_file(EphyEngineView* v,GFile* file,WebKitSaveMode,GCancellable* cancel,GAsyncReadyCallback cb,gpointer user) {
   auto* task=g_task_new(v,cancel,cb,user); g_object_ref(file);
-  auto args=CefDictionaryValue::Create(); args->SetString("format","mhtml");
-  data(v)->protocol->send("Page.captureSnapshot",args,[task,file](auto reply,const auto& error) {
-    if(!error.empty()||!reply)g_task_return_new_error(task,G_IO_ERROR,G_IO_ERROR_FAILED,"%s",error.c_str());
+  auto args=new_object();
+  json_object_set_string_member(args.get(), "format", "mhtml");
+  data(v)->protocol->send("Page.captureSnapshot", args.get(), [task,file](JsonObject* reply, const std::string& error) {
+    if (!error.empty() || !reply) g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_FAILED,
+      "%s", error.empty() ? "The page did not return a snapshot" : error.c_str());
     else {
-      auto text=reply->GetString("data").ToString(); GError* failure=nullptr;
-      if(g_file_replace_contents(file,text.data(),text.size(),nullptr,false,G_FILE_CREATE_PRIVATE,nullptr,g_task_get_cancellable(task),&failure))g_task_return_boolean(task,true);
-      else g_task_return_error(task,failure);
+      auto text = string_member(reply, "data"); GError* failure = nullptr;
+      if (g_file_replace_contents(file, text.data(), text.size(), nullptr, false, G_FILE_CREATE_PRIVATE, nullptr, g_task_get_cancellable(task), &failure)) g_task_return_boolean(task, true);
+      else g_task_return_error(task, failure);
     }
-    g_object_unref(file);g_object_unref(task);
+    g_object_unref(file); g_object_unref(task);
   });
 }
 gboolean ephy_engine_web_view_get_tls_info(EphyEngineView* v,GTlsCertificate** certificate,GTlsCertificateFlags* errors) {
   if(certificate)*certificate=nullptr;if(errors)*errors=GTlsCertificateFlags(0);
-  if (auto page = data(v)->browser->brave_page()) return page->tls_info(certificate, errors);
-  auto b=data(v)->browser->cef_browser();if(!b)return false;
-  auto entry=b->GetHost()->GetVisibleNavigationEntry();auto ssl=entry?entry->GetSSLStatus():nullptr;
-  auto cert=ssl?ssl->GetX509Certificate():nullptr;if(!cert)return false;
-  if(errors)*errors=ephy_engine_certificate_errors(ssl->GetCertStatus(),cert);
-  if(certificate) {
-    *certificate=ephy_engine_certificate_to_tls(cert);
-    if(!*certificate)return false;
-  }
-  return true;
+  auto page = data(v)->browser->brave_page();
+  return page && page->tls_info(certificate, errors);
 }
 gboolean ephy_engine_web_view_tls_is_secure(EphyEngineView* view) {
   if (auto page = data(view)->browser->brave_page()) return page->tls_secure();
@@ -1733,18 +1343,14 @@ gboolean ephy_engine_web_view_tls_is_secure(EphyEngineView* view) {
 void ephy_engine_web_view_get_snapshot(EphyEngineView* v,WebKitSnapshotRegion region,WebKitSnapshotOptions,GCancellable* cancel,GAsyncReadyCallback cb,gpointer user) {
   auto* task=g_task_new(v,cancel,cb,user);
   if (g_task_return_error_if_cancelled(task)) { g_object_unref(task); return; }
-  if (auto page = data(v)->browser->brave_page()) {
-    page->snapshot([task](GdkTexture* texture, const std::string& error) {
-      if (g_task_return_error_if_cancelled(task)) { g_object_unref(task); return; }
-      if (texture) g_task_return_pointer(task, g_object_ref(texture), g_object_unref);
-      else g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_FAILED, "%s", error.c_str());
-      g_object_unref(task);
-    }, region == WEBKIT_SNAPSHOT_REGION_FULL_DOCUMENT);
-    return;
-  }
-  auto* texture=data(v)->browser->snapshot_texture();
-  if(!texture){unsupported(task,"The tab has no readable CEF frame");return;}
-  g_task_return_pointer(task,texture,g_object_unref);g_object_unref(task);
+  auto page = data(v)->browser->brave_page();
+  if (!page) { unsupported(task, "The tab has no page to snapshot"); return; }
+  page->snapshot([task](GdkTexture* texture, const std::string& error) {
+    if (g_task_return_error_if_cancelled(task)) { g_object_unref(task); return; }
+    if (texture) g_task_return_pointer(task, g_object_ref(texture), g_object_unref);
+    else g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_FAILED, "%s", error.c_str());
+    g_object_unref(task);
+  }, region == WEBKIT_SNAPSHOT_REGION_FULL_DOCUMENT);
 }
 GdkTexture* ephy_engine_web_view_get_snapshot_finish(EphyEngineView*,GAsyncResult* r,GError** e) { return GDK_TEXTURE(g_task_propagate_pointer(G_TASK(r),e)); }
 WebKitUserContentManager* ephy_engine_web_view_get_user_content_manager(EphyEngineView* v) { return data(v)->ucm; }
@@ -1771,18 +1377,11 @@ EphyEngineSessionState* ephy_engine_web_view_session_state_new(GBytes* bytes) { 
 EphyEngineSessionState* ephy_engine_web_view_session_state_ref(EphyEngineSessionState* s) { g_atomic_ref_count_inc(&s->refs);return s; }
 void ephy_engine_web_view_session_state_unref(EphyEngineSessionState* s) { if(g_atomic_ref_count_dec(&s->refs)){g_bytes_unref(s->bytes);delete s;} }
 GBytes* ephy_engine_web_view_session_state_serialize(EphyEngineSessionState* s) { return g_bytes_ref(s->bytes); }
-void ephy_engine_web_view_send_message_to_page(EphyEngineView* v,WebKitUserMessage*,GCancellable* cancel,GAsyncReadyCallback cb,gpointer user) { unsupported(g_task_new(v,cancel,cb,user),"WebKit web-process messages are unavailable on Chromium"); }
+void ephy_engine_web_view_send_message_to_page(EphyEngineView* v,WebKitUserMessage*,GCancellable* cancel,GAsyncReadyCallback cb,gpointer user) { unsupported(g_task_new(v,cancel,cb,user),"WebKit web-process messages are unavailable in the Brave engine"); }
 WebKitUserMessage* ephy_engine_web_view_send_message_to_page_finish(EphyEngineView*,GAsyncResult* r,GError** e) { return WEBKIT_USER_MESSAGE(g_task_propagate_pointer(G_TASK(r),e)); }
 void ephy_engine_web_view_set_cors_allowlist(EphyEngineView*,const gchar* const*) { /* Internal schemes enforce their own access policy. */ }
 gboolean ephy_engine_web_view_get_is_web_process_responsive(EphyEngineView* v) { return !data(v)->disposed; }
-void ephy_engine_web_view_terminate_web_process(EphyEngineView* v) { data(v)->protocol->send("Page.crash",nullptr); }
-
-EphyEngineView* ephy_engine_view_for_browser(int id) {
-  for(auto* view:views) if(auto b=view->browser->cef_browser();b&&b->GetIdentifier()==id&&!view->disposed)return view->self;
-  return nullptr;
-}
-
-CefRefPtr<CefBrowser> ephy_engine_view_browser(EphyEngineView* view) {return data(view)->browser->cef_browser();}
+void ephy_engine_web_view_terminate_web_process(EphyEngineView* v) { data(v)->protocol->send("Page.crash", nullptr); }
 
 std::shared_ptr<GnosisBrave::Page> ephy_engine_view_brave_page(EphyEngineView* view) { return data(view)->browser->brave_page(); }
 guint64 ephy_engine_web_view_get_document_epoch(EphyEngineView* view) { return data(view)->protocol->document_epoch; }

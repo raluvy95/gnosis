@@ -25,7 +25,7 @@ typedef struct _EphyEngineFind EphyEngineFind;
 typedef struct _EphyEngineInspector EphyEngineInspector;
 typedef struct _EphyEngineResource EphyEngineResource;
 typedef struct _EphyEngineSessionState EphyEngineSessionState;
-/* Requested CEF window.open geometry. Presence flags distinguish omitted values;
+/* Requested window.open geometry. Presence flags distinguish omitted values;
  * GTK/Wayland do not promise absolute placement. */
 typedef struct {
   GdkRectangle geometry;
@@ -372,13 +372,13 @@ ephy_engine_web_view_session_state_unref     (EphyEngineSessionState *state);
 
 GBytes *
 ephy_engine_web_view_session_state_serialize (EphyEngineSessionState *state);
-/* Startup configuration inventory, not a query of Chromium's live extension state. */
+/* Startup configuration inventory, not a query of the engine's live extension state. */
 JsonArray *ephy_engine_extensions_dup_installed(void);
 gint ephy_engine_web_view_get_extension_tab_id(EphyEngineView *view);
 gboolean ephy_engine_web_view_set_extension_popup(EphyEngineView *popup, EphyEngineView *owner);
 char *ephy_engine_dup_version_info(void);
 void ephy_engine_web_view_set_user_agent_override(EphyEngineView *, const char *);
-/* Recognized CEF subprocesses exit here without unwinding the caller's stack.
+/* Recognized helper subprocesses exit here without unwinding the caller's stack.
  * Browser execution returns -1; preparation failure returns an exit status. */
 int ephy_engine_execute_process(int argc, char** argv);
 gboolean ephy_engine_initialize(int argc, char** argv, const char* profile, gboolean self_test);

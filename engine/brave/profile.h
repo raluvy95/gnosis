@@ -4,6 +4,9 @@
 G_BEGIN_DECLS
 gboolean gnosis_brave_profile_prepare(const char *directory, GError **error);
 
+/* Chromium text preferences from Gnosis settings JSON; absent keys stay unchanged. */
+gboolean gnosis_brave_profile_prepare_text(const char *directory, const char *preferences, GError **error);
+
 /* Own profile only: never change another browser's native host registration. */
 gboolean gnosis_brave_profile_prepare_keepassxc(const char *directory, GError **error);
 char *gnosis_brave_password_manager(const char *directory);

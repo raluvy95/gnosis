@@ -62,6 +62,22 @@ Keep Chromium memory core dumps disabled.
 
 ## Current work
 
+- [o] Remove CEF (2026-12-01). CEF sources, SDK fetch, build options and CEF-only
+  engine tests are removed. Not yet built with Nix or run. Engine C++ passed a
+  compile and symbol check using a placeholder WebKit header; compositor.c, the
+  C app shell, meson/CMake and Nix files were not built.
+- [o] View-source through Page.getResourceContent, and spell checking, caret
+  browsing, default charset and preferred languages written to the Brave profile
+  (applied at next Brave start). Runtime behavior unverified.
+- [ ] Brave services with no implementation: saved site permissions from GTK
+  controls, per-host TLS exceptions, per-session storage blocking, HTTP auth,
+  client certificates, permission requests via the GTK signal, load-error pages,
+  downloads from a bare URL, tab mute/audio state, resource responses,
+  user-agent override, engine feature overrides, popup geometry, persistent
+  upload folder, per-tab encoding.
+- [ ] Replace the removed CEF engine tests with Brave coverage, starting with
+  TLS errors, permissions and internal page-message isolation.
+
 - [ ] Use the `googledot-blue` cursor design for the AI co-cursor, recolored
   to the user's system accent color. User request (2026-11-01).
 - [ ] Fix multiple keyboard layout support. User report (2026-11-01): Gnosis
